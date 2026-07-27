@@ -25,7 +25,7 @@ Add this to your Claude Desktop config file:
       "command": "python",
       "args": ["/path/to/steam-library-mcp/server.py"],
       "env": {
-        "TURSO_URL": "https://steamdb-trentbroderick.aws-us-east-2.turso.io",
+        "TURSO_URL": "your-turso-database-url",
         "TURSO_TOKEN": "your-turso-token-here",
         "STEAM_API_KEY": "your-steam-api-key"
       }
@@ -49,6 +49,41 @@ The tools will appear automatically.
 | `steam_get_stats` | Library statistics (overview, genres, completion, deck, backlog, playtime, recent) |
 | `steam_update_game_status` | Mark games as completed, abandoned, or not interested |
 | `steam_run_query` | Run custom SQL queries against the database |
+
+## Scheduled database synchronization
+
+`prefect_flows.py` wraps the existing sync tools as Prefect flows. The proposed
+Serverless deployments in `prefect.yaml` use the managed `default-work-pool`:
+
+| Deployment | Proposed schedule (`America/New_York`) |
+|---|---|
+| `daily-recent-games` | Daily at 6:00 AM |
+| `weekly-new-games` | Sunday at 6:30 AM |
+| `biweekly-metadata-refresh` | Every 14 days at 7:00 AM, beginning August 3, 2026 |
+
+The flows expect two Prefect Secret blocks:
+
+- `steam-turso-token` → `TURSO_TOKEN`
+- `steam-api-key` → `STEAM_API_KEY`
+
+`TURSO_URL` and `STEAM_ID` are non-secret Serverless environment variables in
+`prefect.yaml`. Secret values must never be committed to the repository.
+
+Run the local verification suite with:
+
+```bash
+uv run python -m pytest -q
+```
+
+After reviewing the schedules, work pool, secret block names, and the full git
+diff, create or update the Cloud deployments with:
+
+```bash
+uv run prefect deploy --all --no-prompt
+```
+
+That deployment command writes to Prefect Cloud; do not run it as part of local
+verification.
 
 ## Example Questions
 

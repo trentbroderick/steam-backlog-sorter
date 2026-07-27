@@ -1,0 +1,87 @@
+prefect-version: 3.8.0
+name: steam-backlog-sorter
+
+build: null
+push: null
+pull:
+  - prefect.deployments.steps.git_clone:
+      repository: https://github.com/trentbroderick/steam-backlog-sorter.git
+      branch: main
+
+# Proposed schedules are intentionally kept in source control for review.
+# Running `prefect deploy --all` will create/update these resources in Prefect Cloud.
+deployments:
+  - name: daily-recent-games
+    description: Refresh playtime and achievements for recently played games.
+    tags: [steam, database-sync]
+    entrypoint: prefect_flows.py:recent_sync_flow
+    concurrency_limit: 1
+    schedules:
+      - cron: "0 6 * * *"
+        timezone: America/New_York
+        active: true
+    work_pool:
+      name: default-work-pool
+      job_variables:
+        timeout: 1800
+        env:
+          TURSO_URL: https://steamdb-trentbroderick.aws-us-east-2.turso.io
+          STEAM_ID: "76561198008411530"
+        pip_packages:
+          - "fastmcp[apps]>=3.2.0"
+          - "httpx>=0.27.0"
+          - "libsql-client>=0.3.0"
+          - "pydantic>=2.0.0"
+          - "howlongtobeatpy>=1.0.0"
+          - "prefab-ui>=0.18.3"
+
+  - name: weekly-new-games
+    description: Detect newly purchased games and add full metadata.
+    tags: [steam, database-sync]
+    entrypoint: prefect_flows.py:new_games_sync_flow
+    concurrency_limit: 1
+    schedules:
+      - cron: "30 6 * * 0"
+        timezone: America/New_York
+        active: true
+    work_pool:
+      name: default-work-pool
+      job_variables:
+        timeout: 5400
+        env:
+          TURSO_URL: https://steamdb-trentbroderick.aws-us-east-2.turso.io
+          STEAM_ID: "76561198008411530"
+        pip_packages:
+          - "fastmcp[apps]>=3.2.0"
+          - "httpx>=0.27.0"
+          - "libsql-client>=0.3.0"
+          - "pydantic>=2.0.0"
+          - "howlongtobeatpy>=1.0.0"
+          - "prefab-ui>=0.18.3"
+
+  - name: biweekly-metadata-refresh
+    description: Refresh reviews, Steam Deck status, genres, and Metacritic data.
+    tags: [steam, database-sync]
+    entrypoint: prefect_flows.py:metadata_refresh_flow
+    parameters:
+      batch_size: 75
+    concurrency_limit: 1
+    schedules:
+      - interval: "P14D"
+        anchor_date: "2026-08-03T07:00:00-04:00"
+        timezone: America/New_York
+        active: true
+    work_pool:
+      name: default-work-pool
+      job_variables:
+        timeout: 10800
+        env:
+          TURSO_URL: https://steamdb-trentbroderick.aws-us-east-2.turso.io
+          STEAM_ID: "76561198008411530"
+        pip_packages:
+          - "fastmcp[apps]>=3.2.0"
+          - "httpx>=0.27.0"
+          - "libsql-client>=0.3.0"
+          - "pydantic>=2.0.0"
+          - "howlongtobeatpy>=1.0.0"
+          - "prefab-ui>=0.18.3"
