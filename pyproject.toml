@@ -10,8 +10,15 @@ dependencies = [
     "pydantic>=2.0.0",
     "howlongtobeatpy>=1.0.0",
     "prefab-ui>=0.18.3",
+    "prefect>=3.4,<4",
 ]
 
 [build-system]
 requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
