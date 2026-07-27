@@ -25,7 +25,7 @@ Add this to your Claude Desktop config file:
       "command": "python",
       "args": ["/path/to/steam-library-mcp/server.py"],
       "env": {
-        "TURSO_URL": "https://steamdb-trentbroderick.aws-us-east-2.turso.io",
+        "TURSO_URL": "your-turso-database-url",
         "TURSO_TOKEN": "your-turso-token-here",
         "STEAM_API_KEY": "your-steam-api-key"
       }
