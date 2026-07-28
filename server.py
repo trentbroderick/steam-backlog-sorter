@@ -27,7 +27,7 @@ try:
     from prefab_ui.components import (
         Column, Row, Grid, Card, CardContent, CardFooter, CardHeader, CardTitle, CardDescription,
         Dashboard, DashboardItem,
-        Heading, Badge, Muted, Separator, Image, Progress,
+        Heading, Badge, Muted, Separator, Image, Progress, Icon,
         Metric, Ring, Tabs, Tab,
         DataTable, DataTableColumn,
         Alert, AlertTitle, AlertDescription,
@@ -463,49 +463,44 @@ def _review_badge_variant(score: Optional[float]) -> str:
 
 
 # -- Genre accent colors -------------------------------------------------------
-# Pre-built Tailwind class strings (full strings required for JIT discovery).
-_GENRE_CARD_CLASSES: Dict[str, str] = {
-    "action":               "border-t-2 border-red-500/40",
-    "indie":                "border-t-2 border-pink-500/40",
-    "adventure":            "border-t-2 border-emerald-500/40",
-    "rpg":                  "border-t-2 border-purple-500/40",
-    "strategy":             "border-t-2 border-amber-500/40",
-    "simulation":           "border-t-2 border-cyan-500/40",
-    "casual":               "border-t-2 border-sky-400/40",
-    "racing":               "border-t-2 border-orange-500/40",
-    "sports":               "border-t-2 border-lime-500/40",
-    "free to play":         "border-t-2 border-teal-400/40",
-    "massively multiplayer":"border-t-2 border-violet-500/40",
-    "early access":         "border-t-2 border-yellow-500/40",
-    "education":            "border-t-2 border-blue-500/40",
-    "sexual content":       "border-t-2 border-rose-400/40",
-    "nudity":               "border-t-2 border-rose-400/40",
+# Two dicts collapsed into one table of (card, hero) pairs. Literal class
+# strings are preserved for Tailwind JIT discovery, per the original note.
+# Opacity raised /40 -> /70: the old value was invisible against
+# --card: 220 16% 11%.
+_GENRE_BORDERS: Dict[str, tuple] = {
+    "action":                ("border-t-2 border-red-500/70",     "border-t-4 border-red-500/70"),
+    "indie":                 ("border-t-2 border-pink-500/70",    "border-t-4 border-pink-500/70"),
+    "adventure":             ("border-t-2 border-emerald-500/70", "border-t-4 border-emerald-500/70"),
+    "rpg":                   ("border-t-2 border-purple-500/70",  "border-t-4 border-purple-500/70"),
+    "strategy":              ("border-t-2 border-amber-500/70",   "border-t-4 border-amber-500/70"),
+    "simulation":            ("border-t-2 border-cyan-500/70",    "border-t-4 border-cyan-500/70"),
+    "casual":                ("border-t-2 border-sky-400/70",     "border-t-4 border-sky-400/70"),
+    "racing":                ("border-t-2 border-orange-500/70",  "border-t-4 border-orange-500/70"),
+    "sports":                ("border-t-2 border-lime-500/70",    "border-t-4 border-lime-500/70"),
+    "free to play":          ("border-t-2 border-teal-400/70",    "border-t-4 border-teal-400/70"),
+    "massively multiplayer": ("border-t-2 border-violet-500/70",  "border-t-4 border-violet-500/70"),
+    "early access":          ("border-t-2 border-yellow-500/70",  "border-t-4 border-yellow-500/70"),
+    "education":             ("border-t-2 border-blue-500/70",    "border-t-4 border-blue-500/70"),
+    "sexual content":        ("border-t-2 border-rose-400/70",    "border-t-4 border-rose-400/70"),
+    "nudity":                ("border-t-2 border-rose-400/70",    "border-t-4 border-rose-400/70"),
 }
-
-_GENRE_HERO_CLASSES: Dict[str, str] = {
-    "action":               "border-t-4 border-red-500/60",
-    "indie":                "border-t-4 border-pink-500/60",
-    "adventure":            "border-t-4 border-emerald-500/60",
-    "rpg":                  "border-t-4 border-purple-500/60",
-    "strategy":             "border-t-4 border-amber-500/60",
-    "simulation":           "border-t-4 border-cyan-500/60",
-    "casual":               "border-t-4 border-sky-400/60",
-    "racing":               "border-t-4 border-orange-500/60",
-    "sports":               "border-t-4 border-lime-500/60",
-    "free to play":         "border-t-4 border-teal-400/60",
-    "massively multiplayer":"border-t-4 border-violet-500/60",
-    "early access":         "border-t-4 border-yellow-500/60",
-    "education":            "border-t-4 border-blue-500/60",
-    "sexual content":       "border-t-4 border-rose-400/60",
-    "nudity":               "border-t-4 border-rose-400/60",
-}
+_GENRE_BORDER_FALLBACK = ("border-t-2 border-slate-500/70", "border-t-4 border-slate-500/70")
 
 
 def _genre_card_class(genre: str, hero: bool = False) -> str:
-    """Return Tailwind border classes for a genre, for card or hero treatment."""
-    key = (genre or "").lower().strip()
-    mapping = _GENRE_HERO_CLASSES if hero else _GENRE_CARD_CLASSES
-    return mapping.get(key, "border-t-2 border-slate-500/40" if not hero else "border-t-4 border-slate-500/60")
+    """Return the Tailwind top-border class for a genre, card or hero weight."""
+    pair = _GENRE_BORDERS.get((genre or "").lower().strip(), _GENRE_BORDER_FALLBACK)
+    return pair[1 if hero else 0]
+
+
+def _ach_ring_variant(pct: float) -> str:
+    """Achievement completion is a completionism metric, not a quality score.
+
+    It must not reuse _review_badge_variant -- that painted 45% achievements
+    "destructive" red, which reads as a failing grade on a game the player is
+    partway through and enjoying.
+    """
+    return "success" if pct >= 100 else "secondary"
 
 
 # -- Recommendations UI theme -------------------------------------------------
@@ -536,89 +531,139 @@ async def _fetch_image_data_url(app_id: int, client: httpx.AsyncClient) -> Optio
 
 
 def _game_status_badge(g: dict) -> Optional[tuple]:
-    """Return (label, variant) for a game's play status, or None."""
+    """Return (label, variant, lucide_icon) for a game's play status, or None."""
     status = g.get("status", "")
     pt = g.get("playtime_minutes") or 0
     pct = g.get("completion_pct") or 0
     if pt == 0:
-        return ("🟢 Unplayed", "success")
+        return ("Unplayed", "success", "sparkles")
+    # Test done-ness before almost-done. A game at 100% achievements (or one the
+    # player has explicitly marked completed) otherwise rendered "Almost Done"
+    # right next to a full green ring reading "51/51 achievements".
+    if pct >= 100 or status == "completed":
+        return ("Complete", "success", "circle-check")
     if pct >= 80:
-        return ("🔥 Almost Done", "warning")
+        return ("Almost Done", "warning", "flame")
     if status == "in_progress" or pt > 0:
-        return ("🔵 In Progress", "info")
+        return ("In Progress", "info", "circle-play")
     return None
 
 
-def _build_game_grid(items, image_data_urls):
+def _icon_badge(label: str, variant: str, icon: str) -> None:
+    """A Badge with a leading lucide icon instead of an emoji."""
+    with Badge(variant=variant):
+        Icon(name=icon, size="sm")
+        Text(label)
+
+
+def _game_card(g: dict, reasons: list, index: Optional[int] = None, hero: bool = False,
+               image_data_urls: Optional[Dict[int, str]] = None) -> None:
+    """Render a single game card.
+
+    One builder for both the hero slot and the grid. Previously these were two
+    near-identical 50-line blocks that had to be edited in lockstep.
+    """
+    pt      = g.get("playtime_minutes") or 0
+    hltb    = g.get("hltb_main_hours")
+    pct     = g.get("completion_pct") or 0
+    rs      = g.get("review_score") or 0
+    app_id  = g.get("app_id")
+    ach_u   = g.get("achievements_unlocked") or 0
+    ach_t   = g.get("achievements_total") or 0
+    genre   = g.get("primary_genre") or ""
+    name    = g["name"]
+    last_played = _format_relative_date(g.get("last_played_date"))
+
+    border = _genre_card_class(genre, hero=hero)
+    # h-full lets grid cards fill their row: an unplayed game has no achievement
+    # ring, so without it the cards in a row end at ragged heights.
+    shadow = ("shadow-lg" if hero else
+              "h-full transition-all duration-200 hover:scale-[1.02] hover:shadow-xl")
+    title_cls = "text-2xl font-extrabold" if hero else "text-lg font-bold"
+    img_height = "260px" if hero else "140px"
+
+    with Card(css_class=f"overflow-hidden {border} {shadow}"):
+        if app_id:
+            img_src = (image_data_urls or {}).get(app_id)
+            if img_src:
+                Image(src=img_src, alt=name, css_class="w-full object-cover", height=img_height)
+
+        with CardHeader():
+            prefix = f"{index}. " if index is not None else ""
+            CardTitle(content=f"{prefix}{name}", css_class=title_cls)
+            # Genre already reads as the top border; the description carries
+            # developer, and falls back to genre only when there is no developer.
+            CardDescription(
+                content=g.get("developer") or genre or "",
+                css_class="text-base" if hero else None,
+            )
+
+        with CardContent():
+            # Primary metric: critical reception.
+            if rs:
+                Small(f"Review: {rs:.0f}%", css_class="text-muted-foreground mb-1")
+                Progress(value=int(rs), min=0, max=100, variant=_review_badge_variant(rs))
+
+            # Secondary metric: achievement completionism. Neutral by default --
+            # this is not a grade.
+            if pct > 0 and ach_t > 0:
+                with Row(gap=3, css_class="mt-3 items-center"):
+                    Ring(value=int(pct), min=0, max=100, label=f"{pct:.0f}%",
+                         size="sm", variant=_ach_ring_variant(pct))
+                    Muted(f"{ach_u}/{ach_t} achievements")
+
+            # Badge row, hard-capped at three. Anything already encoded above
+            # (review score, genre) is deliberately absent -- rendering the same
+            # datum as a bar AND a pill is what made these cards unreadable.
+            with Row(gap=2, css_class="mt-3 flex-wrap"):
+                emitted = 0
+
+                status_badge = _game_status_badge(g)
+                if status_badge:
+                    _icon_badge(*status_badge)
+                    emitted += 1
+
+                deck = g.get("deck_status", "")
+                if deck == "verified" and emitted < 3:
+                    _icon_badge("Deck Verified", "success", "gamepad-2")
+                    emitted += 1
+                elif deck == "playable" and emitted < 3:
+                    _icon_badge("Deck Playable", "info", "gamepad-2")
+                    emitted += 1
+
+                # One time figure, not two. Time remaining is the decision-relevant
+                # number -- but a game already played past its HLTB estimate has no
+                # meaningful time left, and rendering "0h left" on a game you are
+                # 29 hours into reads as finished. Fall back to time invested.
+                if emitted < 3:
+                    remaining = (hltb - pt / 60) if hltb else 0
+                    if hltb and pt == 0:
+                        _icon_badge(f"{hltb:.0f}h to beat", "secondary", "clock")
+                        emitted += 1
+                    elif round(remaining) >= 1:
+                        _icon_badge(f"{remaining:.0f}h left", "secondary", "clock")
+                        emitted += 1
+                    elif pt > 0:
+                        _icon_badge(f"{_format_hours(pt)} played", "secondary", "clock")
+                        emitted += 1
+
+            # Demoted from a badge -- a date is not a status.
+            if last_played:
+                Muted(f"Last played {last_played}", css_class="mt-2 text-xs")
+
+        with CardFooter():
+            if reasons:
+                limit = None if hero else 2
+                with Div(css_class="border-l-2 border-blue-500/50 pl-3 w-full"):
+                    Text("; ".join(reasons[:limit] if limit else reasons),
+                         css_class="text-sm italic text-muted-foreground")
+
+
+def _build_game_grid(items, image_data_urls, start_index: int = 1):
     """Render a 3-column grid of game recommendation cards."""
     with Grid(columns=3, gap=4):
-        for i, (score, g, reasons) in enumerate(items, 1):
-            pt     = g.get("playtime_minutes") or 0
-            hltb   = g.get("hltb_main_hours")
-            pct    = g.get("completion_pct") or 0
-            rs     = g.get("review_score") or 0
-            app_id = g.get("app_id")
-            ach_unlocked = g.get("achievements_unlocked") or 0
-            ach_total    = g.get("achievements_total") or 0
-            genre        = g.get("primary_genre") or ""
-            genre_border = _genre_card_class(genre)
-            last_played  = _format_relative_date(g.get("last_played_date"))
-            name         = g["name"]
-
-            with Card(css_class=f"overflow-hidden {genre_border} transition-all duration-200 hover:scale-[1.02] hover:shadow-xl"):
-                if app_id:
-                    img_src = (image_data_urls or {}).get(app_id)
-                    if img_src:
-                        Image(src=img_src, alt=name, css_class="w-full object-cover", height="140px")
-
-                with CardHeader():
-                    CardTitle(content=f"{i}. {name}", css_class="text-lg font-bold")
-                    CardDescription(content=g.get("developer") or genre or "")
-
-                with CardContent():
-                    # Review score progress bar with label
-                    if rs:
-                        Small(f"Review: {rs:.0f}%", css_class="text-muted-foreground mb-1")
-                        Progress(value=int(rs), min=0, max=100, variant=_review_badge_variant(rs))
-
-                    # Achievement Ring (if the game has achievements and has been played)
-                    if pct > 0 and ach_total > 0:
-                        with Row(gap=3, css_class="mt-3 items-center"):
-                            Ring(
-                                value=int(pct), min=0, max=100,
-                                label=f"{pct:.0f}%",
-                                size="sm",
-                                variant=_review_badge_variant(pct),
-                            )
-                            Muted(f"{ach_unlocked}/{ach_total} achievements")
-
-                    # Metadata badges — color-coded by type
-                    with Row(gap=2, css_class="mt-2 flex-wrap"):
-                        status_badge = _game_status_badge(g)
-                        if status_badge:
-                            Badge(label=status_badge[0], variant=status_badge[1])
-                        deck = g.get("deck_status", "")
-                        if deck == "verified":
-                            Badge(label="🎮 Deck Verified", variant="success")
-                        elif deck == "playable":
-                            Badge(label="🎮 Deck Playable", variant="info")
-                        if pt > 0:
-                            Badge(label=f"🕹 {_format_hours(pt)} played", variant="secondary")
-                        if hltb:
-                            left = max(0, hltb - pt / 60) if pt > 0 else hltb
-                            Badge(label=f"⏱ {left:.0f}h {'left' if pt > 0 else 'HLTB'}", variant="secondary")
-                        if rs:
-                            Badge(label=f"{rs:.0f}% positive", variant=_review_badge_variant(rs))
-                        if genre:
-                            Badge(label=genre, variant="outline")
-                        if last_played:
-                            Badge(label=f"📅 {last_played}", variant="outline")
-
-                with CardFooter():
-                    with Div(css_class="w-full space-y-2"):
-                        with Div(css_class="border-l-2 border-blue-500/50 pl-3"):
-                            Text(f"✨ {'; '.join(reasons[:2])}", css_class="text-sm italic text-muted-foreground")
-                        Muted(f'💬 Try: "Tell me more about {name}" or "Plan a session for {name}"')
+        for i, (score, g, reasons) in enumerate(items, start_index):
+            _game_card(g, reasons, index=i, hero=False, image_data_urls=image_data_urls)
 
 
 def _build_recommendations_app(
@@ -645,7 +690,9 @@ def _build_recommendations_app(
     with Column(gap=4) as view:
         # Header row
         with Row(gap=2, css_class="items-center justify-between flex-wrap"):
-            Heading(f"🎮 Recommended for {device_label}")
+            with Row(gap=2, css_class="items-center"):
+                Icon(name="gamepad-2", size="lg")
+                Heading(f"Recommended for {device_label}")
             with Row(gap=2):
                 if mood:
                     Badge(label=mood.title(), variant="secondary")
@@ -683,78 +730,29 @@ def _build_recommendations_app(
         # Hero card for #1 pick
         if top:
             _, hero_g, hero_reasons = top[0]
-            hero_pt    = hero_g.get("playtime_minutes") or 0
-            hero_hltb  = hero_g.get("hltb_main_hours")
-            hero_pct   = hero_g.get("completion_pct") or 0
-            hero_rs    = hero_g.get("review_score") or 0
-            hero_app   = hero_g.get("app_id")
-            hero_ach_u = hero_g.get("achievements_unlocked") or 0
-            hero_ach_t = hero_g.get("achievements_total") or 0
-            hero_genre = hero_g.get("primary_genre") or ""
-            hero_border = _genre_card_class(hero_genre, hero=True)
-            hero_last_played = _format_relative_date(hero_g.get("last_played_date"))
-            hero_name  = hero_g["name"]
+            _game_card(hero_g, hero_reasons, index=None, hero=True,
+                       image_data_urls=image_data_urls)
 
-            with Card(css_class=f"overflow-hidden {hero_border} shadow-lg"):
-                if hero_app:
-                    img_src = (image_data_urls or {}).get(hero_app)
-                    if img_src:
-                        Image(src=img_src, alt=hero_name, css_class="w-full object-cover", height="260px")
-                with CardHeader():
-                    CardTitle(content=f"🏆 {hero_name}", css_class="text-2xl font-extrabold")
-                    CardDescription(
-                        content=hero_g.get("developer") or hero_genre or "",
-                        css_class="text-base",
-                    )
-                with CardContent():
-                    if hero_rs:
-                        Small(f"Review: {hero_rs:.0f}%", css_class="text-muted-foreground mb-1")
-                        Progress(value=int(hero_rs), min=0, max=100, variant=_review_badge_variant(hero_rs))
-                    if hero_pct > 0 and hero_ach_t > 0:
-                        with Row(gap=3, css_class="mt-3 items-center"):
-                            Ring(
-                                value=int(hero_pct), min=0, max=100,
-                                label=f"{hero_pct:.0f}%",
-                                size="sm",
-                                variant=_review_badge_variant(hero_pct),
-                            )
-                            Muted(f"{hero_ach_u}/{hero_ach_t} achievements")
-                    with Row(gap=2, css_class="mt-3 flex-wrap"):
-                        hero_status = _game_status_badge(hero_g)
-                        if hero_status:
-                            Badge(label=hero_status[0], variant=hero_status[1])
-                        hero_deck = hero_g.get("deck_status", "")
-                        if hero_deck == "verified":
-                            Badge(label="🎮 Deck Verified", variant="success")
-                        elif hero_deck == "playable":
-                            Badge(label="🎮 Deck Playable", variant="info")
-                        if hero_pt > 0:
-                            Badge(label=f"🕹 {_format_hours(hero_pt)} played", variant="secondary")
-                        if hero_hltb:
-                            left = max(0, hero_hltb - hero_pt / 60) if hero_pt > 0 else hero_hltb
-                            Badge(label=f"⏱ {left:.0f}h {'left' if hero_pt > 0 else 'HLTB'}", variant="secondary")
-                        if hero_rs:
-                            Badge(label=f"{hero_rs:.0f}% positive", variant=_review_badge_variant(hero_rs))
-                        if hero_genre:
-                            Badge(label=hero_genre, variant="outline")
-                        if hero_last_played:
-                            Badge(label=f"📅 {hero_last_played}", variant="outline")
-                with CardFooter():
-                    with Div(css_class="w-full space-y-2"):
-                        with Div(css_class="border-l-2 border-blue-500/50 pl-3"):
-                            Text(f"✨ {'; '.join(hero_reasons)}", css_class="text-sm italic text-muted-foreground")
-                        Muted(f'💬 Try: "Tell me more about {hero_name}" or "Plan a session for {hero_name}"')
+        # Tabbed game grid. NOTE: top[1:] -- the hero is already on screen.
+        # Passing the full list rendered the #1 pick twice, once at 260px and
+        # again as grid card "1.", which is what made the layout look broken.
+        rest = top[1:]
+        if rest or almost_done or quick_plays:
+            with Tabs():
+                if rest:
+                    with Tab("More Picks"):
+                        _build_game_grid(rest, image_data_urls, start_index=2)
+                if almost_done:
+                    with Tab(f"Almost Done ({len(almost_done)})"):
+                        _build_game_grid(almost_done, image_data_urls)
+                if quick_plays:
+                    with Tab(f"Quick Plays ({len(quick_plays)})"):
+                        _build_game_grid(quick_plays, image_data_urls)
 
-        # Tabbed game grid (remaining picks)
-        with Tabs():
-            with Tab(f"All Picks"):
-                _build_game_grid(top, image_data_urls)
-            if almost_done:
-                with Tab(f"Almost Done ({len(almost_done)})"):
-                    _build_game_grid(almost_done, image_data_urls)
-            if quick_plays:
-                with Tab(f"Quick Plays ({len(quick_plays)})"):
-                    _build_game_grid(quick_plays, image_data_urls)
+        # Prompt hint, once. Previously repeated verbatim on every card.
+        Separator()
+        Muted('Ask "Tell me more about <game>" or "Plan a session for <game>" '
+              'to go deeper on any pick.')
 
     return PrefabApp(
         view=view,
@@ -1222,7 +1220,7 @@ def _build_game_detail_app(g: dict, achs: list, img_src: Optional[str] = None) -
                         Badge(label=g["developer"], variant="secondary")
                     if g.get("primary_genre"):
                         Badge(label=g["primary_genre"], variant="outline")
-                    Badge(label=f"🎮 Deck: {deck}", variant="outline")
+                    _icon_badge(f"Deck: {deck}", "outline", "gamepad-2")
                     if g.get("status"):
                         Badge(label=g["status"].replace("_", " ").title(), variant="outline")
 
