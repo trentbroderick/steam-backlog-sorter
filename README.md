@@ -1,6 +1,6 @@
 # Steam Library MCP Server
 
-MCP server that connects Claude to your Steam game library hosted on Turso. Ask natural language questions about your 908-game backlog and get recommendations based on real data.
+MCP server that connects Claude to your Steam game library hosted on Turso. Ask natural language questions about a 1,000+ game backlog and get recommendations based on real data.
 
 ## Setup
 
@@ -44,7 +44,9 @@ The tools will appear automatically.
 |------|-------------|
 | `steam_search_games` | Search for games by name |
 | `steam_query_library` | Filter games by genre, device, status, reviews, HLTB, etc. |
-| `steam_get_recommendations` | Get personalized recommendations by device, mood, time, genre |
+| `steam_get_recommendations` | Get personalized recommendations by device, mood, time, genre, and learned feedback |
+| `steam_record_recommendation_feedback` | Record a selection, start, completion, rating, dismissal, abandonment, or “not tonight” signal; accepts `app_id` to disambiguate duplicate names |
+| `steam_get_taste_profile` | Explain materialized genre preferences and recorded feedback counts |
 | `steam_get_game_detail` | Deep dive into a specific game with achievement breakdown |
 | `steam_get_stats` | Library statistics (overview, genres, completion, deck, backlog, playtime, recent) |
 | `steam_update_game_status` | Mark games as completed, abandoned, or not interested |
@@ -58,6 +60,7 @@ Serverless deployments in `prefect.yaml` use the managed `default-work-pool`:
 | Deployment | Proposed schedule (`America/New_York`) |
 |---|---|
 | `daily-recent-games` | Daily at 6:00 AM |
+| `daily-recommendation-learning` | Daily at 6:20 AM |
 | `weekly-new-games` | Sunday at 6:30 AM |
 | `biweekly-metadata-refresh` | Every 14 days at 7:00 AM, beginning August 3, 2026 |
 
@@ -98,9 +101,14 @@ flowchart LR
     deck --> metadata_sync
     metadata_sync --> games
     metadata_sync --> sync_log
+
+    feedback["libsql://.../user-events"] --> learning["daily recommendation learning"]
+    games --> learning
+    learning --> preferences["libsql://.../player-preferences"]
+    learning --> game_scores["libsql://.../game-scores"]
 ```
 
-The graph is implemented with three `@materialize` tasks in
+The graph is implemented with four `@materialize` tasks in
 `prefect_flows.py`:
 
 | Materialization task | Outputs | External dependencies |
@@ -108,6 +116,35 @@ The graph is implemented with three `@materialize` tasks in
 | `sync_recent_assets` | games, achievements, sync log | recently played games, player achievements |
 | `sync_new_games_assets` | games, achievements, sync log | owned games, player achievements, store details, reviews, Deck reports, HLTB estimates |
 | `refresh_metadata_assets` | games, sync log | store details, reviews, Deck reports |
+| `materialize_recommendation_features` | player preferences, game scores | games, user events |
+
+### Recommendation learning
+
+`learning.py` owns the idempotent Phase 1 schema and deterministic scoring rules.
+The MCP server appends recommendation exposures and explicit feedback to
+`recommendation_runs`, `recommendation_candidates`, and `user_events`. It never
+rewrites existing `games` or `achievements` rows as part of learning.
+
+The supported feedback signals are `selected`, `started`, `completed`,
+`thumbs_up`, `dismissed`, `abandoned`, and `not_tonight`. The daily learning flow
+rebuilds `player_preferences` and `game_scores` from those append-only events.
+Both tables are replaced in one atomic libSQL batch, so a failed rebuild rolls
+back instead of exposing empty or partially refreshed features.
+Genre and per-game adjustments are each bounded to ±15 points, and every
+non-zero adjustment is included in the recommendation explanation.
+
+Recommendation results persist the full analyzed candidate count plus the shown
+candidates, base scores, personalized scores, rank, and reasons. Both text and
+Prefab UI responses include a run identifier that can be passed back to
+`steam_record_recommendation_feedback` for attribution.
+When a run identifier is supplied, the server records feedback only if that
+game was exposed in the referenced run. Duplicate exact names fail closed unless
+the caller supplies the owned game's `app_id`.
+
+The schema bootstrap uses only `CREATE TABLE IF NOT EXISTS` and
+`CREATE INDEX IF NOT EXISTS`. It is safe to rerun, but applying it to Turso and
+registering the new deployment are production writes and must be reviewed
+separately from local verification.
 
 Asset definitions include names, descriptions, and ownership metadata so they
 are discoverable in Prefect Cloud. Custom URI schemes intentionally omit

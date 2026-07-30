@@ -47,6 +47,30 @@ SYNC_LOG_TABLE = Asset(
         owners=_OWNER,
     ),
 )
+USER_EVENTS_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/user-events",
+    properties=AssetProperties(
+        name="Steam Recommendation Feedback",
+        description="Append-only user feedback captured from Horizon recommendation tools.",
+        owners=_OWNER,
+    ),
+)
+PLAYER_PREFERENCES_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/player-preferences",
+    properties=AssetProperties(
+        name="Steam Player Preferences",
+        description="Materialized genre preferences derived from recommendation feedback.",
+        owners=_OWNER,
+    ),
+)
+GAME_SCORES_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/game-scores",
+    properties=AssetProperties(
+        name="Personalized Steam Game Scores",
+        description="Per-game affinity scores derived from explicit user interactions.",
+        owners=_OWNER,
+    ),
+)
 
 RECENTLY_PLAYED_GAMES = Asset(
     key="steam://player/recently-played-games",
@@ -151,6 +175,39 @@ async def sync_recent_assets() -> str:
 )
 async def recent_sync_flow() -> str:
     return await sync_recent_assets()
+
+
+@materialize(
+    PLAYER_PREFERENCES_TABLE,
+    GAME_SCORES_TABLE,
+    asset_deps=[GAMES_TABLE, USER_EVENTS_TABLE],
+    name="materialize-recommendation-learning-assets",
+    description="Derive transparent genre preferences and per-game affinity scores.",
+)
+async def materialize_recommendation_features() -> dict[str, int]:
+    sync = await _load_sync_module()
+    result = await sync.rebuild_recommendation_features()
+    try:
+        get_run_logger().info(
+            "Materialized %s game scores and %s preferences from %s events.",
+            result["game_scores"],
+            result["player_preferences"],
+            result["events"],
+        )
+    except MissingContextError:
+        LOGGER.info("Recommendation feature materialization: %s", result)
+    return result
+
+
+@flow(
+    name="steam-recommendation-learning",
+    description="Materialize learned recommendation features from explicit feedback.",
+    retries=2,
+    retry_delay_seconds=60,
+    timeout_seconds=900,
+)
+async def recommendation_learning_flow() -> dict[str, int]:
+    return await materialize_recommendation_features()
 
 
 @materialize(

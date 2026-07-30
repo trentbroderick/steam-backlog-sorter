@@ -49,6 +49,36 @@ def test_metadata_refresh_asset_graph_tracks_catalog_sources():
     }
 
 
+def test_recommendation_learning_asset_graph_tracks_feedback_to_features():
+    assert _asset_keys(prefect_flows.materialize_recommendation_features.assets) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/player-preferences",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/game-scores",
+    }
+    assert _asset_keys(prefect_flows.materialize_recommendation_features.asset_deps) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/user-events",
+    }
+
+
+@pytest.mark.asyncio
+async def test_recommendation_learning_materializes_derived_counts(monkeypatch):
+    calls = []
+
+    async def rebuild():
+        calls.append("rebuild")
+        return {"game_scores": 2, "player_preferences": 1, "events": 3}
+
+    async def load_module():
+        return SimpleNamespace(rebuild_recommendation_features=rebuild)
+
+    monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+
+    result = await prefect_flows.materialize_recommendation_features.fn()
+
+    assert result == {"game_scores": 2, "player_preferences": 1, "events": 3}
+    assert calls == ["rebuild"]
+
+
 @pytest.mark.asyncio
 async def test_sync_module_loads_missing_secrets_and_preserves_existing_env(
     monkeypatch,

@@ -12,6 +12,7 @@ import os
 import pathlib
 import asyncio
 import base64
+import uuid
 from collections.abc import Callable
 from typing import Optional, List, Dict, Any
 from enum import Enum
@@ -19,8 +20,15 @@ from datetime import datetime
 
 import httpx
 import libsql_client
+from libsql_client.client import InStatement
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from fastmcp import FastMCP
+
+from learning import (
+    ensure_learning_schema,
+    personalization_adjustment,
+    rebuild_learning_features as _rebuild_learning_features,
+)
 
 try:
     from prefab_ui.app import PrefabApp
@@ -88,6 +96,30 @@ async def _execute_turso(sql: str, params: Optional[list] = None) -> int:
         return result.rows_affected
 
 
+async def _execute_turso_transaction(
+    statements: list[tuple[str, Optional[list]]],
+) -> None:
+    """Execute all statements as one atomic Turso HTTP batch."""
+    async with libsql_client.create_client(
+        url=TURSO_URL,
+        auth_token=TURSO_TOKEN,
+    ) as client:
+        batch: List[InStatement] = [
+            libsql_client.Statement(sql, params)
+            for sql, params in statements
+        ]
+        await client.batch(batch)
+
+
+async def rebuild_recommendation_features() -> dict[str, int]:
+    """Materialize learned recommendation features into Turso."""
+    return await _rebuild_learning_features(
+        query=_query_turso,
+        execute=_execute_turso,
+        execute_transaction=_execute_turso_transaction,
+    )
+
+
 def _format_hours(minutes: Optional[int]) -> str:
     """Convert minutes to human-readable hours."""
     if not minutes or minutes == 0:
@@ -151,6 +183,16 @@ class GameStatusEnum(str, Enum):
     COMPLETED = "completed"
     ABANDONED = "abandoned"
     NOT_INTERESTED = "not_interested"
+
+
+class RecommendationEventEnum(str, Enum):
+    SELECTED = "selected"
+    STARTED = "started"
+    COMPLETED = "completed"
+    THUMBS_UP = "thumbs_up"
+    DISMISSED = "dismissed"
+    ABANDONED = "abandoned"
+    NOT_TONIGHT = "not_tonight"
 
 
 class SearchGamesInput(BaseModel):
@@ -218,6 +260,25 @@ class GetRecommendationsInput(BaseModel):
     genre: Optional[str] = Field(default=None, description="Preferred genre (e.g., 'RPG', 'Action', 'Platformer')")
     count: Optional[int] = Field(default=8, description="Number of recommendations", ge=1, le=20)
     include_in_progress: Optional[bool] = Field(default=True, description="Include games you've already started?")
+
+
+class RecommendationFeedbackInput(BaseModel):
+    """Explicit feedback used to improve future recommendations."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    game_name: str = Field(..., min_length=1, max_length=200)
+    app_id: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description="Steam app ID used to disambiguate games with identical names",
+    )
+    event_type: RecommendationEventEnum
+    recommendation_run_id: Optional[str] = Field(default=None, max_length=100)
+    device: Optional[DeviceEnum] = None
+    mood: Optional[str] = Field(default=None, max_length=100)
+    available_hours: Optional[float] = Field(default=None, ge=0.5, le=200)
+    note: Optional[str] = Field(default=None, max_length=500)
 
 
 class RenderGamesInput(BaseModel):
@@ -305,7 +366,7 @@ async def steam_search_games(params: SearchGamesInput) -> str:
     """Search for games in the Steam library by name.
 
     Use this to find specific games, look up a title, or check if a game is owned.
-    Searches across all 908 games in the library.
+    Searches across the complete 1,000+ game library.
 
     Returns matching games with playtime, achievement progress, review scores,
     HLTB estimates, Deck compatibility, and genre.
@@ -355,7 +416,7 @@ async def steam_query_library(params: QueryLibraryInput) -> str:
 
     Filter by genre, device compatibility, play status, review scores, HLTB times,
     achievement completion, and more. Supports sorting and pagination.
-    Scans all 908 games in the database  -  never a random subset.
+    Scans the complete 1,000+ game database  -  never a random subset.
 
     Use this for questions like:
     - "What unplayed RPGs do I have?"
@@ -654,9 +715,15 @@ def _game_card(g: dict, reasons: list, index: Optional[int] = None, hero: bool =
 
         with CardFooter():
             if reasons:
-                limit = None if hero else 2
+                visible_reasons = list(reasons) if hero else list(reasons[:2])
+                if not hero:
+                    visible_reasons.extend(
+                        reason
+                        for reason in reasons[2:]
+                        if reason.startswith("Your ")
+                    )
                 with Div(css_class="border-l-2 border-blue-500/50 pl-3 w-full"):
-                    Text("; ".join(reasons[:limit] if limit else reasons),
+                    Text("; ".join(visible_reasons),
                          css_class="text-sm italic text-muted-foreground")
 
 
@@ -674,6 +741,7 @@ def _build_recommendations_app(
     hours: Optional[float],
     image_data_urls: Optional[Dict[int, str]] = None,
     total_candidates: int = 0,
+    run_id: Optional[str] = None,
 ) -> "PrefabApp":
     # Summary stats
     avg_review = (sum(g.get("review_score") or 0 for _, g, _ in top) / len(top)) if top else 0
@@ -754,6 +822,8 @@ def _build_recommendations_app(
         Separator()
         Muted('Ask "Tell me more about <game>" or "Plan a session for <game>" '
               'to go deeper on any pick.')
+        if run_id:
+            Muted(f"Feedback run: {run_id}", css_class="text-xs")
 
     return PrefabApp(
         view=view,
@@ -763,11 +833,154 @@ def _build_recommendations_app(
 
 
 @mcp.tool(
+    name="steam_get_taste_profile",
+    annotations={
+        "title": "Get Learned Steam Taste",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def steam_get_taste_profile() -> str:
+    """Explain the materialized preferences and feedback behind recommendations."""
+    await ensure_learning_schema(_execute_turso)
+    preferences = await _query_turso(
+        """SELECT dimension, value, weight, sample_size
+           FROM player_preferences
+           ORDER BY weight DESC, sample_size DESC, value"""
+    )
+    event_counts = await _query_turso(
+        """SELECT event_type, COUNT(*) AS total
+           FROM user_events
+           GROUP BY event_type
+           ORDER BY total DESC, event_type"""
+    )
+
+    lines = ["## Your Learned Steam Taste", ""]
+    if preferences:
+        lines.append("### Genre preferences")
+        for row in preferences:
+            sample_label = "signal" if int(row["sample_size"]) == 1 else "signals"
+            lines.append(
+                f"- **{str(row['value']).title()}**: {float(row['weight']):+.1f} "
+                f"from {row['sample_size']} {sample_label}"
+            )
+    else:
+        lines.append(
+            "No preferences have been materialized yet. Record recommendation "
+            "feedback, then run the preference materialization."
+        )
+
+    lines.extend(["", "### Recorded feedback"])
+    if event_counts:
+        lines.extend(
+            f"- {row['event_type']}: {row['total']}" for row in event_counts
+        )
+    else:
+        lines.append("- No feedback recorded yet")
+    return "\n".join(lines)
+
+
+@mcp.tool(
+    name="steam_record_recommendation_feedback",
+    annotations={
+        "title": "Record Recommendation Feedback",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+)
+async def steam_record_recommendation_feedback(
+    params: RecommendationFeedbackInput,
+) -> str:
+    """Record an append-only preference signal for an owned Steam game."""
+    await ensure_learning_schema(_execute_turso)
+    if params.app_id is not None:
+        games = await _query_turso(
+            "SELECT app_id, name FROM games WHERE app_id = ? LIMIT 1",
+            [params.app_id],
+        )
+    else:
+        games = await _query_turso(
+            """SELECT app_id, name FROM games
+               WHERE LOWER(name) LIKE LOWER(?)
+               ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END,
+                        playtime_minutes DESC
+               LIMIT 5""",
+            [f"%{params.game_name}%", params.game_name],
+        )
+    if not games:
+        return f"No game found matching '{params.game_name}'."
+
+    exact_matches = [
+        game
+        for game in games
+        if str(game["name"]).casefold() == params.game_name.casefold()
+    ]
+    if len(exact_matches) > 1:
+        matches = ", ".join(
+            f"{candidate['name']} (app_id {candidate['app_id']})"
+            for candidate in exact_matches
+        )
+        return (
+            f"Multiple owned games have exact name '{params.game_name}': "
+            f"{matches}. Please provide app_id."
+        )
+    if exact_matches:
+        game = exact_matches[0]
+    elif len(games) > 1:
+        matches = ", ".join(str(candidate["name"]) for candidate in games)
+        return (
+            f"Multiple games match '{params.game_name}': {matches}. "
+            "Please use an exact game name."
+        )
+    else:
+        game = games[0]
+
+    if params.recommendation_run_id:
+        attributed_candidates = await _query_turso(
+            """SELECT 1 FROM recommendation_candidates
+               WHERE run_id = ? AND app_id = ?
+               LIMIT 1""",
+            [params.recommendation_run_id, game["app_id"]],
+        )
+        if not attributed_candidates:
+            return (
+                f"Run '{params.recommendation_run_id}' did not expose "
+                f"{game['name']} (app_id {game['app_id']}). "
+                "Feedback was not recorded."
+            )
+
+    await _execute_turso(
+        """INSERT INTO user_events
+               (event_id, app_id, event_type, recommendation_run_id,
+                device, mood, available_hours, note)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        [
+            uuid.uuid4().hex,
+            game["app_id"],
+            params.event_type.value,
+            params.recommendation_run_id,
+            params.device.value if params.device else None,
+            params.mood,
+            params.available_hours,
+            params.note,
+        ],
+    )
+    return (
+        f"Recorded **{params.event_type.value}** feedback for **{game['name']}**. "
+        "The next preference materialization will apply it to recommendations."
+    )
+
+
+@mcp.tool(
     name="steam_get_recommendations",
     app=True,
     annotations={
         "title": "Get Game Recommendations",
-        "readOnlyHint": True,
+        "readOnlyHint": False,
         "destructiveHint": False,
         "idempotentHint": False,
         "openWorldHint": False
@@ -794,6 +1007,23 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
     to get app_ids, then pass them to steam_render_games for the Prefab UI.
     """
     try:
+        await ensure_learning_schema(_execute_turso)
+        preference_rows = await _query_turso(
+            """SELECT value, weight FROM player_preferences
+               WHERE dimension = 'genre'"""
+        )
+        affinity_rows = await _query_turso(
+            "SELECT app_id, affinity_score FROM game_scores"
+        )
+        genre_preferences = {
+            str(row["value"]).lower(): float(row["weight"])
+            for row in preference_rows
+        }
+        game_affinities = {
+            int(row["app_id"]): float(row["affinity_score"])
+            for row in affinity_rows
+        }
+
         # Build different recommendation pools
         # completed games are deprioritized in scoring rather than excluded
         conditions = ["status NOT IN ('abandoned', 'not_interested')"]
@@ -830,6 +1060,7 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
 
         # Score each game
         scored = []
+        base_scores = {}
         for g in rows:
             score = 0.0
             reasons = []
@@ -931,6 +1162,16 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
                 score -= 100
                 reasons.append("Story completed  -  deprioritized")
 
+            app_id = int(g["app_id"])
+            base_scores[app_id] = score
+            adjustment, learning_reasons = personalization_adjustment(
+                g,
+                genre_preferences=genre_preferences,
+                game_affinities=game_affinities,
+            )
+            score += adjustment
+            reasons.extend(learning_reasons)
+
             if not reasons:
                 reasons.append(f"{g.get('primary_genre', 'Game')}  -  {g.get('review_desc', '')}")
 
@@ -941,6 +1182,40 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
         total_candidates = len(scored)
         top = scored[:params.count]
 
+        run_id = uuid.uuid4().hex
+        exposure_statements: list[tuple[str, Optional[list]]] = [
+            (
+                """INSERT INTO recommendation_runs
+                       (run_id, device, mood, available_hours, candidate_count)
+                   VALUES (?, ?, ?, ?, ?)""",
+                [
+                    run_id,
+                    params.device.value if params.device else None,
+                    params.mood,
+                    params.available_hours,
+                    total_candidates,
+                ],
+            )
+        ]
+        for rank, (score, game, reasons) in enumerate(top, 1):
+            exposure_statements.append(
+                (
+                    """INSERT INTO recommendation_candidates
+                           (run_id, app_id, rank, base_score,
+                            personalized_score, reasons_json)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    [
+                        run_id,
+                        game["app_id"],
+                        rank,
+                        base_scores[int(game["app_id"])],
+                        score,
+                        json.dumps(reasons),
+                    ],
+                )
+            )
+        await _execute_turso_transaction(exposure_statements)
+
         device_label = {
             DeviceEnum.STEAM_DECK: "Steam Deck",
             DeviceEnum.LIVING_ROOM: "Living Room PC",
@@ -949,7 +1224,10 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
         }.get(params.device, "any device")
 
         # Build text fallback for LLM context
-        lines = [f"## Recommended Games for {device_label}\n"]
+        lines = [
+            f"## Recommended Games for {device_label}\n",
+            f"Recommendation run: `{run_id}`\n",
+        ]
         if params.mood:
             lines.append(f"*Mood: {params.mood}*\n")
         if params.available_hours:
@@ -988,7 +1266,15 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
                     for aid, url in zip(app_ids, results)
                     if isinstance(url, str)
                 }
-                return _build_recommendations_app(top, device_label, params.mood, params.available_hours, image_data_urls, total_candidates=total_candidates)
+                return _build_recommendations_app(
+                    top,
+                    device_label,
+                    params.mood,
+                    params.available_hours,
+                    image_data_urls,
+                    total_candidates=total_candidates,
+                    run_id=run_id,
+                )
             except Exception:
                 pass
 

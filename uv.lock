@@ -3473,7 +3473,7 @@ requires-dist = [
     { name = "fastmcp", extras = ["apps"], specifier = ">=3.2.0" },
     { name = "howlongtobeatpy", specifier = ">=1.0.0" },
     { name = "httpx", specifier = ">=0.27.0" },
-    { name = "libsql-client", specifier = ">=0.3.0" },
+    { name = "libsql-client", specifier = "==0.3.1" },
     { name = "prefab-ui", specifier = ">=0.18.3" },
     { name = "prefect", specifier = ">=3.4,<4" },
     { name = "pydantic", specifier = ">=2.0.0" },

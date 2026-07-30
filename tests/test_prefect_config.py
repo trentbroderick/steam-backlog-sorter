@@ -6,7 +6,7 @@ from prefect.cli.deploy._models import PrefectYamlModel
 PROJECT_ROOT = Path(__file__).parents[1]
 
 
-def test_prefect_yaml_defines_three_managed_deployments_without_inline_secrets():
+def test_prefect_yaml_defines_four_managed_deployments_without_inline_secrets():
     config = yaml.safe_load((PROJECT_ROOT / "prefect.yaml").read_text())
     PrefectYamlModel.model_validate(config)
 
@@ -15,6 +15,7 @@ def test_prefect_yaml_defines_three_managed_deployments_without_inline_secrets()
         "prefect_flows.py:recent_sync_flow",
         "prefect_flows.py:new_games_sync_flow",
         "prefect_flows.py:metadata_refresh_flow",
+        "prefect_flows.py:recommendation_learning_flow",
     }
 
     for deployment in deployments:
@@ -23,6 +24,11 @@ def test_prefect_yaml_defines_three_managed_deployments_without_inline_secrets()
         assert "TURSO_TOKEN" not in env
         assert "STEAM_API_KEY" not in env
         assert deployment["concurrency_limit"] == 1
+        pip_packages = deployment["work_pool"]["job_variables"]["pip_packages"]
+        assert [
+            package for package in pip_packages
+            if package.startswith("libsql-client")
+        ] == ["libsql-client==0.3.1"]
 
 
 def test_prefect_yaml_uses_reviewed_schedules_and_public_git_source():
@@ -42,6 +48,9 @@ def test_prefect_yaml_uses_reviewed_schedules_and_public_git_source():
     ]
     assert deployments["weekly-new-games"]["schedules"] == [
         {"cron": "30 6 * * 0", "timezone": "America/New_York", "active": True}
+    ]
+    assert deployments["daily-recommendation-learning"]["schedules"] == [
+        {"cron": "20 6 * * *", "timezone": "America/New_York", "active": True}
     ]
     assert deployments["biweekly-metadata-refresh"]["schedules"] == [
         {
