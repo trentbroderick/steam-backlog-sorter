@@ -14,6 +14,7 @@ def test_recent_sync_asset_graph_tracks_activity_and_achievement_lineage():
         "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
         "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/achievements",
         "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/sync-log",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/gameplay-observations",
     }
     assert _asset_keys(prefect_flows.sync_recent_assets.asset_deps) == {
         "steam://player/recently-played-games",
@@ -60,6 +61,17 @@ def test_recommendation_learning_asset_graph_tracks_feedback_to_features():
     }
 
 
+def test_gameplay_trend_asset_graph_tracks_observations_to_trends():
+    assert _asset_keys(prefect_flows.materialize_gameplay_activity_features.assets) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/gameplay-trends",
+    }
+    assert _asset_keys(
+        prefect_flows.materialize_gameplay_activity_features.asset_deps
+    ) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/gameplay-observations",
+    }
+
+
 @pytest.mark.asyncio
 async def test_recommendation_learning_materializes_derived_counts(monkeypatch):
     calls = []
@@ -77,6 +89,25 @@ async def test_recommendation_learning_materializes_derived_counts(monkeypatch):
 
     assert result == {"game_scores": 2, "player_preferences": 1, "events": 3}
     assert calls == ["rebuild"]
+
+
+@pytest.mark.asyncio
+async def test_gameplay_activity_materialization_rebuilds_trends(monkeypatch):
+    calls = []
+
+    async def rebuild():
+        calls.append("trends")
+        return {"observations": 8, "trends": 3}
+
+    async def load_module():
+        return SimpleNamespace(rebuild_gameplay_activity_features=rebuild)
+
+    monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+
+    result = await prefect_flows.materialize_gameplay_activity_features.fn()
+
+    assert result == {"observations": 8, "trends": 3}
+    assert calls == ["trends"]
 
 
 @pytest.mark.asyncio
@@ -121,6 +152,34 @@ async def test_recent_sync_flow_runs_existing_sync_tool(monkeypatch):
 
     assert result == "## Daily Sync Complete"
     assert calls == ["recent"]
+
+
+@pytest.mark.asyncio
+async def test_recent_sync_flow_materializes_trends_after_sync(monkeypatch):
+    calls = []
+
+    async def sync_recent():
+        calls.append("sync")
+        return "## Daily Sync Complete"
+
+    async def materialize_activity():
+        calls.append("trends")
+        return {"observations": 8, "trends": 3}
+
+    monkeypatch.setattr(prefect_flows, "sync_recent_assets", sync_recent)
+    monkeypatch.setattr(
+        prefect_flows,
+        "materialize_gameplay_activity_features",
+        materialize_activity,
+    )
+
+    result = await prefect_flows.recent_sync_flow.fn()
+
+    assert calls == ["sync", "trends"]
+    assert result == {
+        "sync": "## Daily Sync Complete",
+        "activity": {"observations": 8, "trends": 3},
+    }
 
 
 @pytest.mark.asyncio

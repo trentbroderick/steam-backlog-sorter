@@ -3,10 +3,40 @@ import pytest
 import server
 
 
+@pytest.mark.parametrize(
+    ("achievement_result", "expected_total", "expected_statement_count"),
+    [
+        (
+            (
+                [
+                    {
+                        "api_name": "WIN_ONE",
+                        "display_name": "Winner",
+                        "description": "Win once",
+                        "unlocked": True,
+                        "unlock_time": 123,
+                        "global_pct": 50.0,
+                    }
+                ],
+                1,
+                1,
+            ),
+            1,
+            2,
+        ),
+        (None, -1, 1),
+    ],
+)
 @pytest.mark.asyncio
-async def test_new_games_sync_reports_progress_before_each_game(monkeypatch):
+async def test_new_games_sync_reports_progress_and_writes_atomically(
+    monkeypatch,
+    achievement_result,
+    expected_total,
+    expected_statement_count,
+):
     progress = []
     writes = []
+    transactions = []
 
     async def steam_api_get(_url, _params):
         return {
@@ -25,6 +55,9 @@ async def test_new_games_sync_reports_progress_before_each_game(monkeypatch):
         writes.append((sql, params))
         return 1
 
+    async def execute_transaction(statements):
+        transactions.append(statements)
+
     async def no_sleep(_seconds):
         return None
 
@@ -32,6 +65,7 @@ async def test_new_games_sync_reports_progress_before_each_game(monkeypatch):
     monkeypatch.setattr(server, "_steam_api_get", steam_api_get)
     monkeypatch.setattr(server, "_query_turso", query_turso)
     monkeypatch.setattr(server, "_execute_turso", execute_turso)
+    monkeypatch.setattr(server, "_execute_turso_transaction", execute_transaction)
     monkeypatch.setattr(server, "_fetch_store_data", lambda _app_id: _async_result({}))
     monkeypatch.setattr(
         server,
@@ -51,7 +85,7 @@ async def test_new_games_sync_reports_progress_before_each_game(monkeypatch):
     monkeypatch.setattr(
         server,
         "_fetch_player_achievements",
-        lambda _app_id: _async_result(([], 0, 0)),
+        lambda _app_id: _async_result(achievement_result),
     )
     monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
 
@@ -65,7 +99,11 @@ async def test_new_games_sync_reports_progress_before_each_game(monkeypatch):
         "Added game 1/1: New Game",
         "Weekly new-game sync finished: 1 added, 0 errors.",
     ]
-    assert writes
+    assert len(transactions) == 1
+    statements = transactions[0]
+    assert len(statements) == expected_statement_count
+    assert statements[0][1][4] == expected_total
+    assert all("sync_log" in sql for sql, _params in writes)
 
 
 async def _async_result(value):

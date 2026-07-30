@@ -63,6 +63,19 @@ def test_personalization_adjustment_caps_each_signal_and_ignores_neutral_values(
     ]
 
 
+def test_personalization_adjustment_caps_and_explains_behavioral_trends():
+    adjustment, reasons = personalization_adjustment(
+        {"app_id": 9, "primary_genre": "Puzzle"},
+        genre_preferences={},
+        game_affinities={},
+        behavior_scores={9: 99.0},
+        behavior_trends={9: "jamming"},
+    )
+
+    assert adjustment == 5.0
+    assert reasons == ["Your recent play trend is jamming (+5.0)"]
+
+
 @pytest.mark.asyncio
 async def test_rebuild_learning_features_derives_affinity_and_genre_preferences():
     connection = sqlite3.connect(":memory:")

@@ -71,6 +71,26 @@ GAME_SCORES_TABLE = Asset(
         owners=_OWNER,
     ),
 )
+GAMEPLAY_OBSERVATIONS_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/gameplay-observations",
+    properties=AssetProperties(
+        name="Steam Gameplay Observations",
+        description=(
+            "Append-only playtime and achievement deltas captured by recent-game syncs."
+        ),
+        owners=_OWNER,
+    ),
+)
+GAMEPLAY_TRENDS_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/gameplay-trends",
+    properties=AssetProperties(
+        name="Steam Gameplay Trends",
+        description=(
+            "Current deterministic activity labels and weak behavioral recommendation scores."
+        ),
+        owners=_OWNER,
+    ),
+)
 
 RECENTLY_PLAYED_GAMES = Asset(
     key="steam://player/recently-played-games",
@@ -157,6 +177,7 @@ def _ensure_success(result: str) -> str:
     GAMES_TABLE,
     ACHIEVEMENTS_TABLE,
     SYNC_LOG_TABLE,
+    GAMEPLAY_OBSERVATIONS_TABLE,
     asset_deps=[RECENTLY_PLAYED_GAMES, PLAYER_ACHIEVEMENTS],
     name="sync-recent-steam-assets",
     description="Update library playtime, achievement progress, and sync history.",
@@ -166,6 +187,26 @@ async def sync_recent_assets() -> str:
     return _ensure_success(await sync.steam_sync_recent())
 
 
+@materialize(
+    GAMEPLAY_TRENDS_TABLE,
+    asset_deps=[GAMEPLAY_OBSERVATIONS_TABLE],
+    name="materialize-gameplay-activity-assets",
+    description="Derive current activity labels and weak behavioral scores.",
+)
+async def materialize_gameplay_activity_features() -> dict[str, int]:
+    sync = await _load_sync_module()
+    result = await sync.rebuild_gameplay_activity_features()
+    try:
+        get_run_logger().info(
+            "Materialized %s gameplay trends from %s observations.",
+            result["trends"],
+            result["observations"],
+        )
+    except MissingContextError:
+        LOGGER.info("Gameplay trend materialization: %s", result)
+    return result
+
+
 @flow(
     name="steam-recent-sync",
     description="Refresh playtime and achievements for recently played Steam games.",
@@ -173,8 +214,10 @@ async def sync_recent_assets() -> str:
     retry_delay_seconds=60,
     timeout_seconds=900,
 )
-async def recent_sync_flow() -> str:
-    return await sync_recent_assets()
+async def recent_sync_flow() -> dict[str, object]:
+    sync_result = await sync_recent_assets()
+    activity_result = await materialize_gameplay_activity_features()
+    return {"sync": sync_result, "activity": activity_result}
 
 
 @materialize(

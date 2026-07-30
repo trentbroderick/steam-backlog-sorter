@@ -136,11 +136,17 @@ def _bounded_signal(value: float) -> float:
     return max(-15.0, min(15.0, float(value)))
 
 
+def _bounded_behavior_signal(value: float) -> float:
+    return max(-5.0, min(5.0, float(value)))
+
+
 def personalization_adjustment(
     game: Mapping[str, Any],
     *,
     genre_preferences: Mapping[str, float],
     game_affinities: Mapping[int, float],
+    behavior_scores: Mapping[int, float] | None = None,
+    behavior_trends: Mapping[int, str] | None = None,
 ) -> tuple[float, list[str]]:
     """Return a bounded score adjustment and human-readable explanations."""
     adjustment = 0.0
@@ -154,9 +160,10 @@ def personalization_adjustment(
         reasons.append(f"Your feedback {verb} {genre} ({genre_signal:+.1f})")
 
     app_id = game.get("app_id")
+    app_key = int(app_id) if app_id is not None else None
     game_signal = (
-        _bounded_signal(game_affinities.get(int(app_id), 0.0))
-        if app_id is not None
+        _bounded_signal(game_affinities.get(app_key, 0.0))
+        if app_key is not None
         else 0.0
     )
     if game_signal:
@@ -167,5 +174,18 @@ def personalization_adjustment(
             reasons.append(
                 f"Your history with this game subtracts {abs(game_signal):.1f}"
             )
+
+    behavior_signal = 0.0
+    trend = "active"
+    if app_key is not None:
+        behavior_signal = _bounded_behavior_signal(
+            (behavior_scores or {}).get(app_key, 0.0)
+        )
+        trend = (behavior_trends or {}).get(app_key, "active")
+    if behavior_signal:
+        adjustment += behavior_signal
+        reasons.append(
+            f"Your recent play trend is {trend} ({behavior_signal:+.1f})"
+        )
 
     return round(adjustment, 1), reasons

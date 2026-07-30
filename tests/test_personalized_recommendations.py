@@ -57,6 +57,14 @@ async def test_recommendations_apply_preferences_and_persist_exposure(monkeypatc
             return [{"value": "adventure", "weight": 10.0}]
         if "FROM game_scores" in sql:
             return []
+        if "FROM gameplay_trends" in sql:
+            return [
+                {
+                    "app_id": 2,
+                    "behavior_score": 3.0,
+                    "trend_type": "jamming",
+                }
+            ]
         if "FROM games" in sql:
             return games
         raise AssertionError(f"Unexpected query: {sql}")
@@ -83,6 +91,7 @@ async def test_recommendations_apply_preferences_and_persist_exposure(monkeypatc
 
     assert result.index("### 1. Adventure Game") < result.index("### 2. Action Game")
     assert "Your feedback favors Adventure (+10.0)" in result
+    assert "Your recent play trend is jamming (+3.0)" in result
     assert "Recommendation run: `" in result
 
     assert len(transaction_batches) == 1

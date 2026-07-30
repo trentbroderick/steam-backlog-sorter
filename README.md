@@ -44,9 +44,11 @@ The tools will appear automatically.
 |------|-------------|
 | `steam_search_games` | Search for games by name |
 | `steam_query_library` | Filter games by genre, device, status, reviews, HLTB, etc. |
-| `steam_get_recommendations` | Get personalized recommendations by device, mood, time, genre, and learned feedback |
+| `steam_get_recommendations` | Get personalized recommendations by device, mood, time, genre, explicit feedback, and recent gameplay trends |
 | `steam_record_recommendation_feedback` | Record a selection, start, completion, rating, dismissal, abandonment, or “not tonight” signal; accepts `app_id` to disambiguate duplicate names |
 | `steam_get_taste_profile` | Explain materialized genre preferences and recorded feedback counts |
+| `steam_get_activity_digest` | Summarize games that are started, active, returned to, heavily played, or cooling off |
+| `steam_get_game_timeline` | Show stored playtime and achievement deltas for one game |
 | `steam_get_game_detail` | Deep dive into a specific game with achievement breakdown |
 | `steam_get_stats` | Library statistics (overview, genres, completion, deck, backlog, playtime, recent) |
 | `steam_update_game_status` | Mark games as completed, abandoned, or not interested |
@@ -85,6 +87,8 @@ flowchart LR
     recent_sync --> games["libsql://.../games"]
     recent_sync --> achievements["libsql://.../achievements"]
     recent_sync --> sync_log["libsql://.../sync-log"]
+    recent_sync --> observations["libsql://.../gameplay-observations"]
+    observations --> trends["libsql://.../gameplay-trends"]
 
     owned["steam://player/owned-games"] --> new_sync["weekly new-games sync"]
     player_ach --> new_sync
@@ -108,12 +112,13 @@ flowchart LR
     learning --> game_scores["libsql://.../game-scores"]
 ```
 
-The graph is implemented with four `@materialize` tasks in
+The graph is implemented with five `@materialize` tasks in
 `prefect_flows.py`:
 
 | Materialization task | Outputs | External dependencies |
 |---|---|---|
-| `sync_recent_assets` | games, achievements, sync log | recently played games, player achievements |
+| `sync_recent_assets` | games, achievements, sync log, gameplay observations | recently played games, player achievements |
+| `materialize_gameplay_activity_features` | gameplay trends | gameplay observations |
 | `sync_new_games_assets` | games, achievements, sync log | owned games, player achievements, store details, reviews, Deck reports, HLTB estimates |
 | `refresh_metadata_assets` | games, sync log | store details, reviews, Deck reports |
 | `materialize_recommendation_features` | player preferences, game scores | games, user events |
@@ -132,6 +137,31 @@ Both tables are replaced in one atomic libSQL batch, so a failed rebuild rolls
 back instead of exposing empty or partially refreshed features.
 Genre and per-game adjustments are each bounded to ±15 points, and every
 non-zero adjustment is included in the recommendation explanation.
+
+### Passive gameplay activity
+
+`activity.py` records immutable observations whenever the daily recent-games
+sync detects a playtime or achievement change. The observation ID is derived
+from the Steam state rather than the previous database state, so retrying a
+partially completed sync cannot duplicate the same snapshot. The observation
+insert and the corresponding `games` and `achievements` updates run in one
+atomic libSQL batch.
+
+After the daily sync, Prefect rebuilds `gameplay_trends` from those observations.
+Rules are deterministic and expose their measured evidence:
+
+| Trend | Rule | Recommendation score |
+|---|---|---:|
+| `started` | First positive playtime in the last 30 days | +1.5 |
+| `active` | Positive playtime or achievement change in the last 7 days | +1.0 |
+| `returned` | New activity after at least a 30-day observation gap | +2.0 |
+| `jamming` | At least 3 active days or 300 minutes in the last 7 days | +3.0 |
+| `cooling_off` | Last positive activity was 8 to 21 days ago | -0.5 |
+
+Behavioral adjustments are capped at ±5 points and remain weaker than explicit
+feedback. `cooling_off` does not mean abandoned; abandonment is recorded only
+from explicit user feedback. Prefect tracks freshness and lineage, while Turso
+stores the observation and trend rows queried by MCP.
 
 Recommendation results persist the full analyzed candidate count plus the shown
 candidates, base scores, personalized scores, rank, and reasons. Both text and
@@ -173,4 +203,6 @@ verification.
 - "What RPGs am I closest to finishing?"
 - "What cult classics am I sleeping on?"
 - "Show me my backlog stats"
+- "What have I been playing lately?"
+- "Show me my history with Balatro"
 - "What are the best unplayed indie games I own?"

@@ -24,6 +24,11 @@ from libsql_client.client import InStatement
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 from fastmcp import FastMCP
 
+from activity import (
+    build_gameplay_observation,
+    ensure_activity_schema,
+    rebuild_gameplay_trends as _rebuild_gameplay_trends,
+)
 from learning import (
     ensure_learning_schema,
     personalization_adjustment,
@@ -120,6 +125,15 @@ async def rebuild_recommendation_features() -> dict[str, int]:
     )
 
 
+async def rebuild_gameplay_activity_features() -> dict[str, int]:
+    """Materialize deterministic gameplay trends into Turso."""
+    return await _rebuild_gameplay_trends(
+        query=_query_turso,
+        execute=_execute_turso,
+        execute_transaction=_execute_turso_transaction,
+    )
+
+
 def _format_hours(minutes: Optional[int]) -> str:
     """Convert minutes to human-readable hours."""
     if not minutes or minutes == 0:
@@ -128,6 +142,32 @@ def _format_hours(minutes: Optional[int]) -> str:
     if hours < 1:
         return f"{minutes}m"
     return f"{hours:.1f}h"
+
+
+def _format_activity_minutes(minutes: int, *, signed: bool = True) -> str:
+    """Format an activity delta compactly while preserving its sign."""
+    prefix = "+" if signed and minutes >= 0 else "-" if signed else ""
+    absolute = abs(minutes)
+    if absolute < 60:
+        value = f"{absolute}m"
+    elif absolute % 60 == 0:
+        value = f"{absolute // 60}h"
+    else:
+        value = f"{absolute / 60:.1f}h"
+    return f"{prefix}{value}"
+
+
+def _is_missing_table_error(error: Exception, table: str) -> bool:
+    message = str(error).casefold()
+    marker = "no such table:"
+    if marker not in message:
+        return False
+    suffix = message.split(marker, 1)[1].strip()
+    if not suffix:
+        return False
+    missing_table = suffix.split()[0]
+    missing_table = missing_table.strip("`'\"[];")
+    return missing_table.rsplit(".", 1)[-1] == table.casefold()
 
 
 def _format_relative_date(date_str: Optional[str]) -> Optional[str]:
@@ -281,6 +321,22 @@ class RecommendationFeedbackInput(BaseModel):
     note: Optional[str] = Field(default=None, max_length=500)
 
 
+class ActivityDigestInput(BaseModel):
+    """Input for the current cross-game activity digest."""
+
+    limit: int = Field(default=10, ge=1, le=25)
+
+
+class GameTimelineInput(BaseModel):
+    """Input for one game's historical activity observations."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    game_name: str = Field(..., min_length=1, max_length=200)
+    app_id: Optional[int] = Field(default=None, gt=0)
+    days: int = Field(default=90, ge=1, le=3650)
+
+
 class RenderGamesInput(BaseModel):
     """Input for rendering a custom list of games in the Prefab UI."""
     model_config = ConfigDict(str_strip_whitespace=True)
@@ -339,12 +395,10 @@ class RunSQLInput(BaseModel):
     @classmethod
     def validate_sql(cls, v: str) -> str:
         v_upper = v.strip().upper()
-        if not v_upper.startswith("SELECT"):
+        if not v_upper or v_upper.split(None, 1)[0] != "SELECT":
             raise ValueError("Only SELECT queries are allowed for safety. Use steam_update_game_status for modifications.")
-        dangerous = ["DROP", "DELETE", "INSERT", "UPDATE", "ALTER", "CREATE", "TRUNCATE"]
-        for keyword in dangerous:
-            if keyword in v_upper.split("SELECT", 1)[0]:
-                raise ValueError(f"Query contains forbidden keyword: {keyword}")
+        if ";" in v or "--" in v or "/*" in v or "*/" in v:
+            raise ValueError("SQL separators and comments are not allowed.")
         return v
 
 
@@ -883,6 +937,141 @@ async def steam_get_taste_profile() -> str:
 
 
 @mcp.tool(
+    name="steam_get_activity_digest",
+    annotations={
+        "title": "Get Steam Activity Digest",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def steam_get_activity_digest(params: ActivityDigestInput) -> str:
+    """Summarize measured and inferred gameplay trends across recent games."""
+    try:
+        rows = await _query_turso(
+            """SELECT gt.app_id, g.name, gt.trend_type, gt.behavior_score,
+                      gt.active_days_30d, gt.minutes_7d, gt.minutes_30d,
+                      gt.achievements_30d, gt.updated_at
+               FROM gameplay_trends gt
+               JOIN games g ON g.app_id = gt.app_id
+               ORDER BY gt.behavior_score DESC, gt.minutes_7d DESC, g.name
+               LIMIT ?""",
+            [params.limit],
+        )
+    except Exception as error:
+        if not _is_missing_table_error(error, "gameplay_trends"):
+            raise
+        rows = []
+    if not rows:
+        return (
+            "No gameplay trends have been materialized yet. "
+            "Run the daily recent-games sync after playing a game."
+        )
+
+    lines = ["## Gaming Activity Digest", ""]
+    for row in rows:
+        details = [
+            f"{_format_activity_minutes(int(row['minutes_7d']))} in 7 days",
+            f"{_format_activity_minutes(int(row['minutes_30d']))} in 30 days",
+            f"{int(row['active_days_30d'])} active days",
+        ]
+        achievements = int(row["achievements_30d"])
+        if achievements:
+            details.append(f"{achievements:+d} achievements")
+        lines.append(
+            f"- **{row['name']}**: {row['trend_type']} "
+            f"({float(row['behavior_score']):+.1f}) — {', '.join(details)}"
+        )
+    lines.extend(
+        [
+            "",
+            "Trend labels are deterministic inferences from Steam playtime and "
+            "achievement deltas, not explicit ratings.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+@mcp.tool(
+    name="steam_get_game_timeline",
+    annotations={
+        "title": "Get Steam Game Timeline",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def steam_get_game_timeline(params: GameTimelineInput) -> str:
+    """Show stored playtime and achievement changes for one owned game."""
+    if params.app_id is not None:
+        games = await _query_turso(
+            "SELECT app_id, name FROM games WHERE app_id = ? LIMIT 1",
+            [params.app_id],
+        )
+    else:
+        games = await _query_turso(
+            """SELECT app_id, name FROM games
+               WHERE LOWER(name) LIKE LOWER(?)
+               ORDER BY CASE WHEN LOWER(name) = LOWER(?) THEN 0 ELSE 1 END,
+                        playtime_minutes DESC
+               LIMIT 5""",
+            [f"%{params.game_name}%", params.game_name],
+        )
+    if not games:
+        return f"No game found matching '{params.game_name}'."
+
+    exact = [
+        game
+        for game in games
+        if str(game["name"]).casefold() == params.game_name.casefold()
+    ]
+    if exact:
+        game = exact[0]
+    elif len(games) == 1:
+        game = games[0]
+    else:
+        matches = ", ".join(str(candidate["name"]) for candidate in games)
+        return f"Multiple games match '{params.game_name}': {matches}."
+
+    try:
+        observations = await _query_turso(
+            """SELECT observed_at, total_playtime_minutes,
+                      playtime_delta_minutes, achievement_delta,
+                      recent_playtime_minutes
+               FROM gameplay_observations
+               WHERE app_id = ? AND observed_at >= datetime('now', ?)
+               ORDER BY observed_at DESC""",
+            [game["app_id"], f"-{params.days} days"],
+        )
+    except Exception as error:
+        if not _is_missing_table_error(error, "gameplay_observations"):
+            raise
+        observations = []
+    if not observations:
+        return (
+            f"No gameplay observations recorded for **{game['name']}** "
+            f"in the last {params.days} days."
+        )
+
+    lines = [f"## Gameplay Timeline: {game['name']}", ""]
+    for row in observations:
+        parts = []
+        playtime_delta = int(row["playtime_delta_minutes"])
+        achievement_delta = int(row["achievement_delta"])
+        if playtime_delta:
+            parts.append(f"{_format_activity_minutes(playtime_delta)} playtime")
+        if achievement_delta:
+            parts.append(f"{achievement_delta:+d} achievements")
+        parts.append(
+            f"{_format_activity_minutes(int(row['total_playtime_minutes']), signed=False)} total"
+        )
+        lines.append(f"- {str(row['observed_at'])[:10]}: {', '.join(parts)}")
+    return "\n".join(lines)
+
+
+@mcp.tool(
     name="steam_record_recommendation_feedback",
     annotations={
         "title": "Record Recommendation Feedback",
@@ -1008,12 +1197,17 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
     """
     try:
         await ensure_learning_schema(_execute_turso)
+        await ensure_activity_schema(_execute_turso)
         preference_rows = await _query_turso(
             """SELECT value, weight FROM player_preferences
                WHERE dimension = 'genre'"""
         )
         affinity_rows = await _query_turso(
             "SELECT app_id, affinity_score FROM game_scores"
+        )
+        behavior_rows = await _query_turso(
+            """SELECT app_id, behavior_score, trend_type
+               FROM gameplay_trends"""
         )
         genre_preferences = {
             str(row["value"]).lower(): float(row["weight"])
@@ -1022,6 +1216,14 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
         game_affinities = {
             int(row["app_id"]): float(row["affinity_score"])
             for row in affinity_rows
+        }
+        behavior_scores = {
+            int(row["app_id"]): float(row["behavior_score"])
+            for row in behavior_rows
+        }
+        behavior_trends = {
+            int(row["app_id"]): str(row["trend_type"])
+            for row in behavior_rows
         }
 
         # Build different recommendation pools
@@ -1168,6 +1370,8 @@ async def steam_get_recommendations(params: GetRecommendationsInput):
                 g,
                 genre_preferences=genre_preferences,
                 game_affinities=game_affinities,
+                behavior_scores=behavior_scores,
+                behavior_trends=behavior_trends,
             )
             score += adjustment
             reasons.extend(learning_reasons)
@@ -1940,7 +2144,7 @@ async def steam_run_query(params: RunSQLInput) -> str:
 # Steam API Helpers (for sync operations)
 # =============================================================================
 
-STEAM_API_BASE = "http://api.steampowered.com"
+STEAM_API_BASE = "https://api.steampowered.com"
 STEAM_STORE_BASE = "https://store.steampowered.com"
 
 
@@ -1956,20 +2160,28 @@ async def _steam_api_get(url: str, params: dict) -> Optional[dict]:
     return None
 
 
-async def _fetch_player_achievements(app_id: int) -> tuple:
-    """Fetch achievements for a game. Returns (ach_list, unlocked, total)."""
+async def _fetch_player_achievements(
+    app_id: int,
+) -> Optional[tuple[list[dict], int, int]]:
+    """Fetch achievements, or return None when Steam cannot provide valid state."""
     # Player achievements
     data = await _steam_api_get(
         f"{STEAM_API_BASE}/ISteamUserStats/GetPlayerAchievements/v0001/",
         {"appid": app_id, "key": STEAM_API_KEY, "steamid": STEAM_ID}
     )
     if not data or "playerstats" not in data:
-        return [], 0, 0
+        return None
     ps = data["playerstats"]
-    if not ps.get("success") or "achievements" not in ps:
-        return [], 0, 0
+    if not isinstance(ps, dict) or not ps.get("success"):
+        return None
 
-    raw_achs = ps["achievements"]
+    raw_achs = ps.get("achievements")
+    if not isinstance(raw_achs, list) or any(
+        not isinstance(achievement, dict)
+        or not isinstance(achievement.get("apiname"), str)
+        for achievement in raw_achs
+    ):
+        return None
 
     # Global percentages
     gdata = await _steam_api_get(
@@ -1977,9 +2189,13 @@ async def _fetch_player_achievements(app_id: int) -> tuple:
         {"gameid": app_id}
     )
     gpcts = {}
-    if gdata and "achievementpercentages" in gdata:
-        for a in gdata["achievementpercentages"].get("achievements", []):
-            gpcts[a["name"]] = a["percent"]
+    percentage_data = gdata.get("achievementpercentages") if isinstance(gdata, dict) else None
+    if isinstance(percentage_data, dict):
+        percentages = percentage_data.get("achievements", [])
+        if isinstance(percentages, list):
+            for achievement in percentages:
+                if isinstance(achievement, dict) and "name" in achievement:
+                    gpcts[achievement["name"]] = achievement.get("percent", 0)
 
     # Schema for display names
     sdata = await _steam_api_get(
@@ -1987,10 +2203,17 @@ async def _fetch_player_achievements(app_id: int) -> tuple:
         {"key": STEAM_API_KEY, "appid": app_id}
     )
     smap = {}
-    if sdata and "game" in sdata:
-        for a in sdata["game"].get("availableGameStats", {}).get("achievements", []):
-            smap[a["name"]] = {"display_name": a.get("displayName", a["name"]),
-                               "description": a.get("description", "")}
+    game_data = sdata.get("game") if isinstance(sdata, dict) else None
+    stats = game_data.get("availableGameStats") if isinstance(game_data, dict) else None
+    schema_achievements = stats.get("achievements", []) if isinstance(stats, dict) else []
+    if isinstance(schema_achievements, list):
+        for achievement in schema_achievements:
+            if isinstance(achievement, dict) and "name" in achievement:
+                name = achievement["name"]
+                smap[name] = {
+                    "display_name": achievement.get("displayName", name),
+                    "description": achievement.get("description", ""),
+                }
 
     result = []
     unlocked = 0
@@ -2129,6 +2352,7 @@ async def steam_sync_recent() -> str:
         updated = []
         ach_updated = []
         errors = []
+        await ensure_activity_schema(_execute_turso)
 
         for g in games:
             app_id = g["appid"]
@@ -2148,52 +2372,119 @@ async def steam_sync_recent() -> str:
 
                 old = db_rows[0]
                 old_playtime = old.get("playtime_minutes", 0) or 0
+                old_unlocked = old.get("achievements_unlocked", 0) or 0
+                old_total = old.get("achievements_total")
+                if old_total is None:
+                    old_total = -1
+                new_unlocked = old_unlocked
+                total = old_total
+                achs = []
                 changes = []
+                achievement_result = None
 
-                # Update playtime if changed
-                if new_playtime != old_playtime:
-                    now_iso = datetime.now().isoformat()
-                    await _execute_turso(
-                        """UPDATE games SET playtime_minutes = ?, last_played = ?,
-                           last_played_date = DATE('now'), updated_at = ?
-                           WHERE app_id = ?""",
-                        [new_playtime, int(datetime.now().timestamp()), now_iso, app_id]
+                if total != 0:
+                    achievement_result = await _fetch_player_achievements(app_id)
+                    if achievement_result is not None:
+                        achs, new_unlocked, total = achievement_result
+
+                playtime_changed = new_playtime != old_playtime
+                achievements_changed = achievement_result is not None and (
+                    new_unlocked != old_unlocked or total != old_total
+                )
+                if not playtime_changed and not achievements_changed:
+                    continue
+
+                now_iso = datetime.now().isoformat()
+                last_played_epoch = g.get("rtime_last_played")
+                observation = build_gameplay_observation(
+                    app_id=app_id,
+                    old_playtime_minutes=old_playtime,
+                    new_playtime_minutes=new_playtime,
+                    old_achievements_unlocked=old_unlocked,
+                    new_achievements_unlocked=new_unlocked,
+                    recent_playtime_minutes=g.get("playtime_2weeks"),
+                    last_played_epoch=last_played_epoch,
+                )
+                statements: list[tuple[str, Optional[list]]] = [
+                    (
+                        """INSERT OR IGNORE INTO gameplay_observations
+                               (observation_id, app_id, total_playtime_minutes,
+                                playtime_delta_minutes, achievements_unlocked,
+                                achievement_delta, recent_playtime_minutes,
+                                last_played_epoch, source)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            observation["observation_id"],
+                            observation["app_id"],
+                            observation["total_playtime_minutes"],
+                            observation["playtime_delta_minutes"],
+                            observation["achievements_unlocked"],
+                            observation["achievement_delta"],
+                            observation["recent_playtime_minutes"],
+                            observation["last_played_epoch"],
+                            observation["source"],
+                        ],
+                    )
+                ]
+
+                if playtime_changed:
+                    statements.append(
+                        (
+                            """UPDATE games SET playtime_minutes = ?, last_played = ?,
+                               last_played_date = DATE('now'), updated_at = ?
+                               WHERE app_id = ?""",
+                            [new_playtime, last_played_epoch, now_iso, app_id],
+                        )
                     )
                     diff = new_playtime - old_playtime
-                    changes.append(f"+{diff}min playtime ({_format_hours(old_playtime)} → {_format_hours(new_playtime)})")
-
-                    # Auto-set status to in_progress if was unplayed
+                    changes.append(
+                        f"{diff:+d}min playtime "
+                        f"({_format_hours(old_playtime)} → {_format_hours(new_playtime)})"
+                    )
                     if old_playtime == 0 and new_playtime > 0:
-                        await _execute_turso(
-                            "UPDATE games SET status = 'in_progress' WHERE app_id = ? AND status = 'unplayed'",
-                            [app_id]
+                        statements.append(
+                            (
+                                """UPDATE games SET status = 'in_progress'
+                                   WHERE app_id = ? AND status = 'unplayed'""",
+                                [app_id],
+                            )
                         )
                         changes.append("status → in_progress")
 
-                # Re-check achievements
-                if old.get("achievements_total", 0) and old.get("achievements_total", 0) > 0:
-                    achs, new_unlocked, total = await _fetch_player_achievements(app_id)
-                    old_unlocked = old.get("achievements_unlocked", 0) or 0
-
-                    if new_unlocked != old_unlocked:
-                        pct = (new_unlocked / total * 100) if total > 0 else 0
-                        await _execute_turso(
-                            "UPDATE games SET achievements_unlocked = ?, completion_pct = ?, updated_at = ? WHERE app_id = ?",
-                            [new_unlocked, pct, datetime.now().isoformat(), app_id]
+                if achievements_changed:
+                    pct = (new_unlocked / total * 100) if total > 0 else 0
+                    statements.append(
+                        (
+                            """UPDATE games SET achievements_unlocked = ?,
+                               achievements_total = ?, completion_pct = ?,
+                               updated_at = ? WHERE app_id = ?""",
+                            [new_unlocked, total, pct, now_iso, app_id],
                         )
-                        changes.append(f"achievements {old_unlocked} → {new_unlocked}/{total} ({pct:.0f}%)")
-
-                        # Update individual achievements
-                        for a in achs:
-                            if a["unlocked"]:
-                                await _execute_turso(
-                                    """UPDATE achievements SET unlocked = 1, unlock_time = ?,
-                                       global_pct = ? WHERE app_id = ? AND api_name = ?""",
-                                    [a["unlock_time"], a["global_pct"], app_id, a["api_name"]]
+                    )
+                    changes.append(
+                        f"achievements {old_unlocked} → {new_unlocked}/{total} "
+                        f"({pct:.0f}%)"
+                    )
+                    for achievement in achs:
+                        if achievement["unlocked"]:
+                            statements.append(
+                                (
+                                    """UPDATE achievements SET unlocked = 1,
+                                       unlock_time = ?, global_pct = ?
+                                       WHERE app_id = ? AND api_name = ?""",
+                                    [
+                                        achievement["unlock_time"],
+                                        achievement["global_pct"],
+                                        app_id,
+                                        achievement["api_name"],
+                                    ],
                                 )
-                        ach_updated.append(name)
+                            )
+                    ach_updated.append(name)
 
-                        await asyncio.sleep(1)  # Rate limit
+                await _execute_turso_transaction(statements)
+                if achievements_changed:
+                    await asyncio.sleep(1)  # Rate limit
 
                 if changes:
                     updated.append(f"**{name}**: {', '.join(changes)}")
@@ -2326,39 +2617,57 @@ async def _steam_sync_new_games(
                 hltb_main, hltb_extra, hltb_comp = await _fetch_hltb(name)
 
                 # Fetch achievements
-                achs, ach_unlocked, ach_total = await _fetch_player_achievements(app_id)
+                achievement_result = await _fetch_player_achievements(app_id)
+                if achievement_result is None:
+                    achs, ach_unlocked, ach_total = [], 0, -1
+                else:
+                    achs, ach_unlocked, ach_total = achievement_result
                 pct = (ach_unlocked / ach_total * 100) if ach_total > 0 else 0
                 await asyncio.sleep(1)
 
                 # Determine status
                 status = "in_progress" if playtime > 0 else "unplayed"
 
-                # Insert game
-                await _execute_turso(
-                    """INSERT INTO games (app_id, name, playtime_minutes, last_played,
-                       achievements_total, achievements_unlocked, completion_pct,
-                       hltb_main_hours, hltb_extra_hours, hltb_completionist_hours,
-                       deck_status, review_score, review_count, review_desc, metacritic,
-                       primary_genre, all_genres, developer, publisher, release_date,
-                       status, updated_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    [app_id, name, playtime, g.get("rtime_last_played", 0),
-                     ach_total, ach_unlocked, pct,
-                     hltb_main, hltb_extra, hltb_comp,
-                     deck_status, review_score, review_count, review_desc, metacritic,
-                     primary_genre, genres, developer, publisher, release_date,
-                     status, datetime.now().isoformat()]
-                )
-
-                # Insert achievements
-                for a in achs:
-                    await _execute_turso(
-                        """INSERT OR IGNORE INTO achievements (app_id, api_name, display_name,
-                           description, unlocked, unlock_time, global_pct)
-                           VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                        [app_id, a["api_name"], a["display_name"], a["description"],
-                         a["unlocked"], a["unlock_time"], a["global_pct"]]
+                # Insert the game and its achievement rows atomically. A failed
+                # batch leaves the game absent so the next weekly sync retries it.
+                statements: list[tuple[str, Optional[list]]] = [
+                    (
+                        """INSERT INTO games (app_id, name, playtime_minutes, last_played,
+                           achievements_total, achievements_unlocked, completion_pct,
+                           hltb_main_hours, hltb_extra_hours, hltb_completionist_hours,
+                           deck_status, review_score, review_count, review_desc, metacritic,
+                           primary_genre, all_genres, developer, publisher, release_date,
+                           status, updated_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            app_id, name, playtime, g.get("rtime_last_played", 0),
+                            ach_total, ach_unlocked, pct,
+                            hltb_main, hltb_extra, hltb_comp,
+                            deck_status, review_score, review_count, review_desc,
+                            metacritic, primary_genre, genres, developer, publisher,
+                            release_date, status, datetime.now().isoformat(),
+                        ],
                     )
+                ]
+                for achievement in achs:
+                    statements.append(
+                        (
+                            """INSERT OR IGNORE INTO achievements
+                               (app_id, api_name, display_name, description,
+                                unlocked, unlock_time, global_pct)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            [
+                                app_id,
+                                achievement["api_name"],
+                                achievement["display_name"],
+                                achievement["description"],
+                                achievement["unlocked"],
+                                achievement["unlock_time"],
+                                achievement["global_pct"],
+                            ],
+                        )
+                    )
+                await _execute_turso_transaction(statements)
 
                 hltb_str = f"{hltb_main:.0f}h" if hltb_main else "?"
                 added.append(f"**{name}**  -  {primary_genre} | Reviews: {review_desc or 'N/A'} | "
