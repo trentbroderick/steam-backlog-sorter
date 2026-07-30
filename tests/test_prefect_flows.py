@@ -5,6 +5,50 @@ import pytest
 import prefect_flows
 
 
+def _asset_keys(assets):
+    return {asset.key for asset in assets}
+
+
+def test_recent_sync_asset_graph_tracks_activity_and_achievement_lineage():
+    assert _asset_keys(prefect_flows.sync_recent_assets.assets) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/achievements",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/sync-log",
+    }
+    assert _asset_keys(prefect_flows.sync_recent_assets.asset_deps) == {
+        "steam://player/recently-played-games",
+        "steam://player/achievements",
+    }
+
+
+def test_new_games_asset_graph_tracks_all_enrichment_sources():
+    assert _asset_keys(prefect_flows.sync_new_games_assets.assets) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/achievements",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/sync-log",
+    }
+    assert _asset_keys(prefect_flows.sync_new_games_assets.asset_deps) == {
+        "steam://player/owned-games",
+        "steam://player/achievements",
+        "steamstore://catalog/app-details",
+        "steamstore://catalog/reviews",
+        "steamdeck://compatibility/reports",
+        "howlongtobeat://game-time-estimates",
+    }
+
+
+def test_metadata_refresh_asset_graph_tracks_catalog_sources():
+    assert _asset_keys(prefect_flows.refresh_metadata_assets.assets) == {
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
+        "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/sync-log",
+    }
+    assert _asset_keys(prefect_flows.refresh_metadata_assets.asset_deps) == {
+        "steamstore://catalog/app-details",
+        "steamstore://catalog/reviews",
+        "steamdeck://compatibility/reports",
+    }
+
+
 @pytest.mark.asyncio
 async def test_sync_module_loads_missing_secrets_and_preserves_existing_env(
     monkeypatch,
@@ -43,29 +87,37 @@ async def test_recent_sync_flow_runs_existing_sync_tool(monkeypatch):
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
 
-    result = await prefect_flows.recent_sync_flow.fn()
+    result = await prefect_flows.sync_recent_assets.fn()
 
     assert result == "## Daily Sync Complete"
     assert calls == ["recent"]
 
 
 @pytest.mark.asyncio
-async def test_new_games_flow_runs_existing_sync_tool(monkeypatch):
+async def test_new_games_flow_streams_sync_progress_to_prefect_log(monkeypatch):
     calls = []
+    messages = []
 
-    async def sync_new_games():
+    async def sync_new_games(progress):
         calls.append("new-games")
+        progress("Enriching game 1/2: Portal")
         return "## Weekly Sync Complete"
 
     async def load_module():
-        return SimpleNamespace(steam_sync_new_games=sync_new_games)
+        return SimpleNamespace(_steam_sync_new_games=sync_new_games)
 
+    logger = SimpleNamespace(info=messages.append)
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+    monkeypatch.setattr(prefect_flows, "get_run_logger", lambda: logger)
 
-    result = await prefect_flows.new_games_sync_flow.fn()
+    result = await prefect_flows.sync_new_games_assets.fn()
 
     assert result == "## Weekly Sync Complete"
     assert calls == ["new-games"]
+    assert messages == [
+        "Enriching game 1/2: Portal",
+        "## Weekly Sync Complete",
+    ]
 
 
 @pytest.mark.asyncio
@@ -79,7 +131,7 @@ async def test_sync_flow_raises_when_existing_tool_returns_an_error(monkeypatch)
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
 
     with pytest.raises(RuntimeError, match="STEAM_API_KEY not configured"):
-        await prefect_flows.recent_sync_flow.fn()
+        await prefect_flows.sync_recent_assets.fn()
 
 
 def test_successful_sync_result_is_written_to_prefect_run_log(monkeypatch):
@@ -109,7 +161,7 @@ async def test_metadata_flow_rejects_unsupported_batch_size(monkeypatch, batch_s
     monkeypatch.setattr(prefect_flows, "_load_sync_module", fail_if_loaded)
 
     with pytest.raises(ValueError, match="between 10 and 150"):
-        await prefect_flows.metadata_refresh_flow.fn(batch_size=batch_size)
+        await prefect_flows.refresh_metadata_assets.fn(batch_size=batch_size)
 
 
 @pytest.mark.asyncio
@@ -135,7 +187,7 @@ async def test_metadata_flow_processes_every_batch(monkeypatch):
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
 
-    result = await prefect_flows.metadata_refresh_flow.fn(batch_size=75)
+    result = await prefect_flows.refresh_metadata_assets.fn(batch_size=75)
 
     assert offsets == [0, 75, 150]
     assert result == {
@@ -162,7 +214,7 @@ async def test_metadata_flow_skips_batches_for_empty_library(monkeypatch):
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
 
-    result = await prefect_flows.metadata_refresh_flow.fn(batch_size=75)
+    result = await prefect_flows.refresh_metadata_assets.fn(batch_size=75)
 
     assert result == {
         "games": 0,

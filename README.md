@@ -69,6 +69,50 @@ The flows expect two Prefect Secret blocks:
 `TURSO_URL` and `STEAM_ID` are non-secret Serverless environment variables in
 `prefect.yaml`. Secret values must never be committed to the repository.
 
+### Asset lineage
+
+The scheduled flows materialize the durable Turso tables they mutate and declare
+the external services they consume. After a deployment runs, Prefect Cloud's
+Assets view will assemble these declarations into one cross-flow graph.
+
+```mermaid
+flowchart LR
+    recent["steam://player/recently-played-games"] --> recent_sync["daily recent sync"]
+    player_ach["steam://player/achievements"] --> recent_sync
+    recent_sync --> games["libsql://.../games"]
+    recent_sync --> achievements["libsql://.../achievements"]
+    recent_sync --> sync_log["libsql://.../sync-log"]
+
+    owned["steam://player/owned-games"] --> new_sync["weekly new-games sync"]
+    player_ach --> new_sync
+    store["steamstore://catalog/app-details"] --> new_sync
+    reviews["steamstore://catalog/reviews"] --> new_sync
+    deck["steamdeck://compatibility/reports"] --> new_sync
+    hltb["howlongtobeat://game-time-estimates"] --> new_sync
+    new_sync --> games
+    new_sync --> achievements
+    new_sync --> sync_log
+
+    store --> metadata_sync["biweekly metadata refresh"]
+    reviews --> metadata_sync
+    deck --> metadata_sync
+    metadata_sync --> games
+    metadata_sync --> sync_log
+```
+
+The graph is implemented with three `@materialize` tasks in
+`prefect_flows.py`:
+
+| Materialization task | Outputs | External dependencies |
+|---|---|---|
+| `sync_recent_assets` | games, achievements, sync log | recently played games, player achievements |
+| `sync_new_games_assets` | games, achievements, sync log | owned games, player achievements, store details, reviews, Deck reports, HLTB estimates |
+| `refresh_metadata_assets` | games, sync log | store details, reviews, Deck reports |
+
+Asset definitions include names, descriptions, and ownership metadata so they
+are discoverable in Prefect Cloud. Custom URI schemes intentionally omit
+hyphens because Prefect's asset-key validator only accepts URI-safe schemes.
+
 Run the local verification suite with:
 
 ```bash

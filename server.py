@@ -12,6 +12,7 @@ import os
 import pathlib
 import asyncio
 import base64
+from collections.abc import Callable
 from typing import Optional, List, Dict, Any
 from enum import Enum
 from datetime import datetime
@@ -1944,9 +1945,10 @@ async def steam_sync_recent() -> str:
         return f"Error in daily sync: {e}"
 
 
-@mcp.tool(name="steam_sync_new_games")
-async def steam_sync_new_games() -> str:
-    """Weekly sync: detect newly purchased games, add to database with full enrichment.
+async def _steam_sync_new_games(
+    progress: Callable[[str], None] | None = None,
+) -> str:
+    """Weekly sync with optional progress reporting for long-running enrichments.
 
     Fetches full owned games list from Steam, compares with database,
     and adds any new games with complete enrichment (store data, reviews,
@@ -1957,6 +1959,8 @@ async def steam_sync_new_games() -> str:
             return "Error: STEAM_API_KEY not configured."
 
         # Get full owned games list
+        if progress:
+            progress("Fetching the full Steam library...")
         data = await _steam_api_get(
             f"{STEAM_API_BASE}/IPlayerService/GetOwnedGames/v0001/",
             {"key": STEAM_API_KEY, "steamid": STEAM_ID,
@@ -1973,6 +1977,13 @@ async def steam_sync_new_games() -> str:
 
         new_games = [g for g in steam_games if g["appid"] not in existing_ids]
 
+        if progress:
+            game_word = "game" if len(new_games) == 1 else "games"
+            progress(
+                f"Found {len(new_games)} new {game_word} out of {len(steam_games)} owned games "
+                f"({len(existing_ids)} already in the database)."
+            )
+
         if not new_games:
             await _execute_turso(
                 "INSERT INTO sync_log (sync_time, sync_type, games_added, status) VALUES (?, ?, 0, 'success')",
@@ -1983,10 +1994,13 @@ async def steam_sync_new_games() -> str:
         added = []
         errors = []
 
-        for g in new_games:
+        for index, g in enumerate(new_games, start=1):
             app_id = g["appid"]
             name = g.get("name", f"AppID {app_id}")
             playtime = g.get("playtime_forever", 0)
+
+            if progress:
+                progress(f"Enriching game {index}/{len(new_games)}: {name}")
 
             try:
                 # Fetch store data for enrichment
@@ -2063,9 +2077,13 @@ async def steam_sync_new_games() -> str:
                 hltb_str = f"{hltb_main:.0f}h" if hltb_main else "?"
                 added.append(f"**{name}**  -  {primary_genre} | Reviews: {review_desc or 'N/A'} | "
                              f"HLTB: {hltb_str} | Deck: {deck_status} | {ach_total} achievements")
+                if progress:
+                    progress(f"Added game {index}/{len(new_games)}: {name}")
 
             except Exception as e:
                 errors.append(f"{name}: {e}")
+                if progress:
+                    progress(f"Failed game {index}/{len(new_games)}: {name}: {e}")
 
         # Log
         await _execute_turso(
@@ -2085,10 +2103,21 @@ async def steam_sync_new_games() -> str:
             for e in errors[:10]:
                 lines.append(f"- {e}")
 
+        if progress:
+            progress(
+                f"Weekly new-game sync finished: {len(added)} added, {len(errors)} errors."
+            )
+
         return "\n".join(lines)
 
     except Exception as e:
         return f"Error in weekly sync: {e}"
+
+
+@mcp.tool(name="steam_sync_new_games")
+async def steam_sync_new_games() -> str:
+    """Weekly sync: detect newly purchased games and add full metadata."""
+    return await _steam_sync_new_games()
 
 
 @mcp.tool(name="steam_sync_refresh_metadata")

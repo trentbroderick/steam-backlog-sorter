@@ -6,6 +6,7 @@ import os
 from types import ModuleType
 
 from prefect import flow
+from prefect.assets import Asset, AssetProperties, materialize
 from prefect.blocks.system import Secret
 from prefect.exceptions import MissingContextError
 from prefect.logging import get_run_logger
@@ -16,6 +17,89 @@ _SECRET_BLOCKS = {
     "TURSO_TOKEN": "steam-turso-token",
     "STEAM_API_KEY": "steam-api-key",
 }
+
+_OWNER = ["trent@prefect.io"]
+
+GAMES_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
+    properties=AssetProperties(
+        name="Steam Library Catalog",
+        description=(
+            "The enriched Steam backlog, including playtime, status, reviews, "
+            "genres, Steam Deck compatibility, and completion metrics."
+        ),
+        owners=_OWNER,
+    ),
+)
+ACHIEVEMENTS_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/achievements",
+    properties=AssetProperties(
+        name="Steam Achievement Progress",
+        description="Per-game Steam achievements and the player's unlock state.",
+        owners=_OWNER,
+    ),
+)
+SYNC_LOG_TABLE = Asset(
+    key="libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/sync-log",
+    properties=AssetProperties(
+        name="Steam Synchronization Log",
+        description="Audit history for recent, new-game, and metadata refresh runs.",
+        owners=_OWNER,
+    ),
+)
+
+RECENTLY_PLAYED_GAMES = Asset(
+    key="steam://player/recently-played-games",
+    properties=AssetProperties(
+        name="Recently Played Steam Games",
+        description="Recent playtime reported by the Steam Web API.",
+        owners=_OWNER,
+    ),
+)
+OWNED_GAMES = Asset(
+    key="steam://player/owned-games",
+    properties=AssetProperties(
+        name="Owned Steam Games",
+        description="The player's complete owned-games list from the Steam Web API.",
+        owners=_OWNER,
+    ),
+)
+PLAYER_ACHIEVEMENTS = Asset(
+    key="steam://player/achievements",
+    properties=AssetProperties(
+        name="Steam Player Achievements",
+        description="Per-game player achievement state from the Steam Web API.",
+        owners=_OWNER,
+    ),
+)
+STORE_APP_DETAILS = Asset(
+    key="steamstore://catalog/app-details",
+    properties=AssetProperties(
+        name="Steam Store App Details",
+        description="Genres, publishers, release dates, and Metacritic data.",
+    ),
+)
+STORE_REVIEWS = Asset(
+    key="steamstore://catalog/reviews",
+    properties=AssetProperties(
+        name="Steam Store Reviews",
+        description="Current aggregate review scores and review counts.",
+    ),
+)
+DECK_COMPATIBILITY = Asset(
+    key="steamdeck://compatibility/reports",
+    properties=AssetProperties(
+        name="Steam Deck Compatibility",
+        description="Valve's Steam Deck compatibility reports.",
+    ),
+)
+HLTB_ESTIMATES = Asset(
+    key="howlongtobeat://game-time-estimates",
+    properties=AssetProperties(
+        name="HowLongToBeat Estimates",
+        description="Main-story, extras, and completionist time estimates.",
+    ),
+)
 
 
 async def _load_sync_module() -> ModuleType:
@@ -45,6 +129,19 @@ def _ensure_success(result: str) -> str:
     return result
 
 
+@materialize(
+    GAMES_TABLE,
+    ACHIEVEMENTS_TABLE,
+    SYNC_LOG_TABLE,
+    asset_deps=[RECENTLY_PLAYED_GAMES, PLAYER_ACHIEVEMENTS],
+    name="sync-recent-steam-assets",
+    description="Update library playtime, achievement progress, and sync history.",
+)
+async def sync_recent_assets() -> str:
+    sync = await _load_sync_module()
+    return _ensure_success(await sync.steam_sync_recent())
+
+
 @flow(
     name="steam-recent-sync",
     description="Refresh playtime and achievements for recently played Steam games.",
@@ -53,8 +150,29 @@ def _ensure_success(result: str) -> str:
     timeout_seconds=900,
 )
 async def recent_sync_flow() -> str:
+    return await sync_recent_assets()
+
+
+@materialize(
+    GAMES_TABLE,
+    ACHIEVEMENTS_TABLE,
+    SYNC_LOG_TABLE,
+    asset_deps=[
+        OWNED_GAMES,
+        PLAYER_ACHIEVEMENTS,
+        STORE_APP_DETAILS,
+        STORE_REVIEWS,
+        DECK_COMPATIBILITY,
+        HLTB_ESTIMATES,
+    ],
+    name="sync-new-game-assets",
+    description="Add newly owned games with store, review, Deck, HLTB, and achievement data.",
+)
+async def sync_new_games_assets() -> str:
     sync = await _load_sync_module()
-    return _ensure_success(await sync.steam_sync_recent())
+    logger = get_run_logger()
+    result = await sync._steam_sync_new_games(progress=logger.info)
+    return _ensure_success(result)
 
 
 @flow(
@@ -65,18 +183,17 @@ async def recent_sync_flow() -> str:
     timeout_seconds=3600,
 )
 async def new_games_sync_flow() -> str:
-    sync = await _load_sync_module()
-    return _ensure_success(await sync.steam_sync_new_games())
+    return await sync_new_games_assets()
 
 
-@flow(
-    name="steam-metadata-refresh",
-    description="Refresh reviews, Steam Deck status, genres, and Metacritic data.",
-    retries=1,
-    retry_delay_seconds=600,
-    timeout_seconds=7200,
+@materialize(
+    GAMES_TABLE,
+    SYNC_LOG_TABLE,
+    asset_deps=[STORE_APP_DETAILS, STORE_REVIEWS, DECK_COMPATIBILITY],
+    name="refresh-steam-metadata-assets",
+    description="Refresh catalog reviews, Steam Deck status, genres, and Metacritic data.",
 )
-async def metadata_refresh_flow(batch_size: int = 75) -> dict[str, int]:
+async def refresh_metadata_assets(batch_size: int = 75) -> dict[str, int]:
     if not 10 <= batch_size <= 150:
         raise ValueError("batch_size must be between 10 and 150")
 
@@ -96,3 +213,14 @@ async def metadata_refresh_flow(batch_size: int = 75) -> dict[str, int]:
         "batches": batches,
         "batch_size": batch_size,
     }
+
+
+@flow(
+    name="steam-metadata-refresh",
+    description="Refresh reviews, Steam Deck status, genres, and Metacritic data.",
+    retries=1,
+    retry_delay_seconds=600,
+    timeout_seconds=7200,
+)
+async def metadata_refresh_flow(batch_size: int = 75) -> dict[str, int]:
+    return await refresh_metadata_assets(batch_size=batch_size)
