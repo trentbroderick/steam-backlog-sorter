@@ -9,6 +9,10 @@ def _asset_keys(assets):
     return {asset.key for asset in assets}
 
 
+async def _discard_table_metadata(*_args):
+    pass
+
+
 def test_recent_sync_asset_graph_tracks_activity_and_achievement_lineage():
     assert _asset_keys(prefect_flows.sync_recent_assets.assets) == {
         "libsql://steamdb-trentbroderick.aws-us-east-2.turso.io/games",
@@ -73,6 +77,43 @@ def test_gameplay_trend_asset_graph_tracks_observations_to_trends():
 
 
 @pytest.mark.asyncio
+async def test_publish_table_metadata_exposes_live_row_count_and_schema(monkeypatch):
+    published = {}
+    queries = []
+
+    def add_metadata(asset, metadata):
+        published[asset.key] = metadata
+
+    async def query(sql):
+        queries.append(sql)
+        if sql == "SELECT COUNT(*) AS row_count FROM games":
+            return [{"row_count": 42}]
+        if sql == "PRAGMA table_info(games)":
+            return [
+                {"name": "app_id", "type": "INTEGER", "pk": 1, "notnull": 1},
+                {"name": "name", "type": "TEXT", "pk": 0, "notnull": 1},
+            ]
+        raise AssertionError(f"unexpected query: {sql}")
+
+    monkeypatch.setattr(prefect_flows.Asset, "add_metadata", add_metadata)
+    sync = SimpleNamespace(_query_turso=query)
+
+    await prefect_flows._publish_table_metadata(sync, {prefect_flows.GAMES_TABLE: "games"})
+
+    assert queries == [
+        "SELECT COUNT(*) AS row_count FROM games",
+        "PRAGMA table_info(games)",
+    ]
+    assert published[prefect_flows.GAMES_TABLE.key] == {
+        "table": "games",
+        "row_count": 42,
+        "column_count": 2,
+        "schema": "app_id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL",
+        "primary_key": "app_id",
+    }
+
+
+@pytest.mark.asyncio
 async def test_recommendation_learning_materializes_derived_counts(monkeypatch):
     calls = []
 
@@ -84,6 +125,9 @@ async def test_recommendation_learning_materializes_derived_counts(monkeypatch):
         return SimpleNamespace(rebuild_recommendation_features=rebuild)
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+    monkeypatch.setattr(
+        prefect_flows, "_publish_table_metadata", _discard_table_metadata
+    )
 
     result = await prefect_flows.materialize_recommendation_features.fn()
 
@@ -103,6 +147,9 @@ async def test_gameplay_activity_materialization_rebuilds_trends(monkeypatch):
         return SimpleNamespace(rebuild_gameplay_activity_features=rebuild)
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+    monkeypatch.setattr(
+        prefect_flows, "_publish_table_metadata", _discard_table_metadata
+    )
 
     result = await prefect_flows.materialize_gameplay_activity_features.fn()
 
@@ -136,8 +183,11 @@ async def test_sync_module_loads_missing_secrets_and_preserves_existing_env(
 
 
 @pytest.mark.asyncio
-async def test_recent_sync_flow_runs_existing_sync_tool(monkeypatch):
+async def test_recent_sync_flow_runs_existing_sync_tool_and_publishes_table_metadata(
+    monkeypatch,
+):
     calls = []
+    published = []
 
     async def sync_recent():
         calls.append("recent")
@@ -146,12 +196,29 @@ async def test_recent_sync_flow_runs_existing_sync_tool(monkeypatch):
     async def load_module():
         return SimpleNamespace(steam_sync_recent=sync_recent)
 
+    async def publish_table_metadata(sync, assets):
+        published.append((sync, assets))
+
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+    monkeypatch.setattr(
+        prefect_flows, "_publish_table_metadata", publish_table_metadata
+    )
 
     result = await prefect_flows.sync_recent_assets.fn()
 
     assert result == "## Daily Sync Complete"
     assert calls == ["recent"]
+    assert published == [
+        (
+            await load_module(),
+            {
+                prefect_flows.GAMES_TABLE: "games",
+                prefect_flows.ACHIEVEMENTS_TABLE: "achievements",
+                prefect_flows.SYNC_LOG_TABLE: "sync_log",
+                prefect_flows.GAMEPLAY_OBSERVATIONS_TABLE: "gameplay_observations",
+            },
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -198,6 +265,9 @@ async def test_new_games_flow_streams_sync_progress_to_prefect_log(monkeypatch):
     logger = SimpleNamespace(info=messages.append)
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
     monkeypatch.setattr(prefect_flows, "get_run_logger", lambda: logger)
+    monkeypatch.setattr(
+        prefect_flows, "_publish_table_metadata", _discard_table_metadata
+    )
 
     result = await prefect_flows.sync_new_games_assets.fn()
 
@@ -275,6 +345,9 @@ async def test_metadata_flow_processes_every_batch(monkeypatch):
         )
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+    monkeypatch.setattr(
+        prefect_flows, "_publish_table_metadata", _discard_table_metadata
+    )
 
     result = await prefect_flows.refresh_metadata_assets.fn(batch_size=75)
 
@@ -302,6 +375,9 @@ async def test_metadata_flow_skips_batches_for_empty_library(monkeypatch):
         )
 
     monkeypatch.setattr(prefect_flows, "_load_sync_module", load_module)
+    monkeypatch.setattr(
+        prefect_flows, "_publish_table_metadata", _discard_table_metadata
+    )
 
     result = await prefect_flows.refresh_metadata_assets.fn(batch_size=75)
 

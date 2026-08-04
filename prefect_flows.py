@@ -173,6 +173,42 @@ def _ensure_success(result: str) -> str:
     return result
 
 
+async def _publish_table_metadata(sync: ModuleType, assets: dict[Asset, str]) -> None:
+    """Attach live Turso table shape and row counts to Prefect materializations."""
+    for asset, table_name in assets.items():
+        row_count_rows = await sync._query_turso(
+            f"SELECT COUNT(*) AS row_count FROM {table_name}"
+        )
+        columns = await sync._query_turso(f"PRAGMA table_info({table_name})")
+        primary_key = [
+            column["name"]
+            for column in sorted(columns, key=lambda column: int(column["pk"] or 0))
+            if column["pk"]
+        ]
+        schema = ", ".join(
+            " ".join(
+                part
+                for part in (
+                    column["name"],
+                    column["type"],
+                    "NOT NULL" if column["notnull"] else "",
+                    "PRIMARY KEY" if column["pk"] else "",
+                )
+                if part
+            )
+            for column in columns
+        )
+        asset.add_metadata(
+            {
+                "table": table_name,
+                "row_count": int(row_count_rows[0]["row_count"]),
+                "column_count": len(columns),
+                "schema": schema,
+                "primary_key": ", ".join(primary_key) or "none",
+            }
+        )
+
+
 @materialize(
     GAMES_TABLE,
     ACHIEVEMENTS_TABLE,
@@ -184,7 +220,17 @@ def _ensure_success(result: str) -> str:
 )
 async def sync_recent_assets() -> str:
     sync = await _load_sync_module()
-    return _ensure_success(await sync.steam_sync_recent())
+    result = _ensure_success(await sync.steam_sync_recent())
+    await _publish_table_metadata(
+        sync,
+        {
+            GAMES_TABLE: "games",
+            ACHIEVEMENTS_TABLE: "achievements",
+            SYNC_LOG_TABLE: "sync_log",
+            GAMEPLAY_OBSERVATIONS_TABLE: "gameplay_observations",
+        },
+    )
+    return result
 
 
 @materialize(
@@ -196,6 +242,7 @@ async def sync_recent_assets() -> str:
 async def materialize_gameplay_activity_features() -> dict[str, int]:
     sync = await _load_sync_module()
     result = await sync.rebuild_gameplay_activity_features()
+    await _publish_table_metadata(sync, {GAMEPLAY_TRENDS_TABLE: "gameplay_trends"})
     try:
         get_run_logger().info(
             "Materialized %s gameplay trends from %s observations.",
@@ -230,6 +277,13 @@ async def recent_sync_flow() -> dict[str, object]:
 async def materialize_recommendation_features() -> dict[str, int]:
     sync = await _load_sync_module()
     result = await sync.rebuild_recommendation_features()
+    await _publish_table_metadata(
+        sync,
+        {
+            PLAYER_PREFERENCES_TABLE: "player_preferences",
+            GAME_SCORES_TABLE: "game_scores",
+        },
+    )
     try:
         get_run_logger().info(
             "Materialized %s game scores and %s preferences from %s events.",
@@ -272,7 +326,16 @@ async def sync_new_games_assets() -> str:
     sync = await _load_sync_module()
     logger = get_run_logger()
     result = await sync._steam_sync_new_games(progress=logger.info)
-    return _ensure_success(result)
+    result = _ensure_success(result)
+    await _publish_table_metadata(
+        sync,
+        {
+            GAMES_TABLE: "games",
+            ACHIEVEMENTS_TABLE: "achievements",
+            SYNC_LOG_TABLE: "sync_log",
+        },
+    )
+    return result
 
 
 @flow(
@@ -308,11 +371,19 @@ async def refresh_metadata_assets(batch_size: int = 75) -> dict[str, int]:
         _ensure_success(result)
         batches += 1
 
-    return {
+    result = {
         "games": total,
         "batches": batches,
         "batch_size": batch_size,
     }
+    await _publish_table_metadata(
+        sync,
+        {
+            GAMES_TABLE: "games",
+            SYNC_LOG_TABLE: "sync_log",
+        },
+    )
+    return result
 
 
 @flow(
